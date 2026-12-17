@@ -306,14 +306,16 @@ dropped). Every deploy also runs one build right after that self-check
 (skipped when nothing changed), so the website reads tables from the
 deployed version.
 
-**Customers tab and API** (`customers-api`, a Cloud Run service deployed
+**CRM and its API** (`customers-api`, a Cloud Run service deployed
 automatically, as the `customers-api` account; the website sends
 `/customers-api/...` to it). It reads the `customers` tables, writes the
 access log (`customers_admin.access_log`, kept a year) and reads the
 customer access list in Firestore `config/customerAccess`:
 `{ viewers: [...], sensitive: [...], admins: [...] }`. Unlike the
-dashboard's list, **an empty list means nobody**, and the Customers tab
-shows only for people on it. Admins see the **Match preview** (the latest
+dashboard's list, **an empty list means nobody**. The CRM is its own mode
+of the site, at `/crm` with its own top bar; people on the list choose
+Dashboard or CRM after signing in and switch with the button at the top
+right, and nobody else sees it. Admins see the **Match preview** (the latest
 build in plain words, lists to check, and person and household pages with
 their source records and the links made or refused) and the **Access**
 page, where they edit the list. Every list or page opened is written to the
@@ -333,7 +335,7 @@ curl -sS -X PATCH -H "Authorization: Bearer $(gcloud auth print-access-token)" -
 
 (Or the Firebase console → Firestore → `config` → add document
 `customerAccess` with an array field `admins` holding your email.) Reload
-the dashboard: the Customers tab appears. Add everyone else on the Access
+the dashboard: a **CRM** button appears at the top right. Add everyone else on the Access
 page.
 
 **New connector secrets** (for example a second FareHarbor company's keys)

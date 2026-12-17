@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useAuth } from "../lib/auth";
 import { workspaceDomain } from "../lib/firebase";
+import { markJustSignedIn } from "../lib/mode";
 
 export function SignIn({ message }: { message?: string }) {
   const { signIn } = useAuth();
@@ -8,13 +9,14 @@ export function SignIn({ message }: { message?: string }) {
   return (
     <main className="signin">
       <div className="signin-card">
-        <h1>Business Dashboard</h1>
+        <h1>Calleva</h1>
+        <p className="muted" style={{ margin: 0 }}>Business dashboard and CRM</p>
         <p className="muted">Sign in with your {workspaceDomain ? `@${workspaceDomain}` : "organization"} Google account.</p>
         {(message || error) && <div className="error-banner">{message ?? error}</div>}
         <button
           type="button"
           className="button button-primary"
-          onClick={() => signIn().catch((e: Error) => setError(e.message.replace(/^Firebase: /, "")))}
+          onClick={() => signIn().then(markJustSignedIn).catch((e: Error) => setError(e.message.replace(/^Firebase: /, "")))}
         >
           Sign in with Google
         </button>

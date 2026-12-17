@@ -414,3 +414,7 @@ textarea {
   font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--text-primary);
   background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; max-width: 480px; resize: vertical;
 }
+.mode-choice { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 12px 14px; text-decoration: none; color: inherit; text-align: left; }
+a.button { text-decoration: none; color: inherit; display: inline-flex; align-items: center; }
+/* The email is on the Sign out button's tooltip; on narrower screens the top bar needs the room. */
+@media (max-width: 1440px) { .topbar .user-email { display: none; } }

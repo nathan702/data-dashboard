@@ -357,10 +357,14 @@ channels, and registrations matched back.
 
 **This repository**, as separate pieces: `services/customers` (ingest, build
 and sync jobs) and a separate `customers-api` Cloud Run service with its own
-account. **Same website**: a Customers tab on data.calleva.org, shown only to
-people on the customer access list; the site sends `/customers-api` to the new
-service, which checks the list itself (hiding the tab is convenience, not the
-protection). This reuses the connector framework, privacy
+account. **Same website, two modes** (decided after PR 6): the Dashboard
+at `/` (where every existing link, saved report and Slack digest already
+points) and the **CRM** at `/crm`, each with its own top bar, so neither
+crowds the other. Right after signing in, people on the customer access
+list choose Dashboard or CRM; a button at the top right switches. Everyone
+else sees only the Dashboard. The site sends `/customers-api` to the new
+service, which checks the list itself (hiding the CRM is convenience, not
+the protection). This reuses the connector framework, privacy
 helpers, CI, demo warehouse and deploy self-check, and keeps one place to
 maintain. The boundary that matters is **who can read the data** (separate
 datasets and accounts), not where the code is. Revisit when the intranet
@@ -451,7 +455,7 @@ and `match_stats` (counts only, kept per build), and appends id changes to
 Cloud Run service (the `services/customers` image, entry point
 `dist/server.js`, as the `customers-api` account), the `/customers-api/**`
 route on data.calleva.org (a Firebase Hosting rewrite), the access list
-(`config/customerAccess`) and a **Customers** tab with the admin-only
+(`config/customerAccess`) and a Customers tab (now the CRM mode, PR 6b) with the admin-only
 **Match preview** and **Access** pages. Decisions made while building:
 - *Access:* sign-in is checked as on the dashboard (Google, allowed
   domains), then the account must be on `config/customerAccess`
@@ -498,6 +502,13 @@ route on data.calleva.org (a Firebase Hosting rewrite), the access list
   always/never merge rules first. Then "turn it on".
 
 ### Session 4 — lookup (Phase 2)
+
+**PR 6b · Dashboard and CRM modes** (built). The CRM moves to `/crm` with
+its own top bar (Match preview, Access; later Search); the dashboard stays
+at `/` and gets a **CRM** button at the top right, the CRM a **Dashboard**
+button. After signing in, people on the customer access list are asked
+which to open (`/start`); others go straight to the dashboard. `/customers`
+links redirect to `/crm`, `/dashboard` to `/`.
 
 **PR 7 · Search and people / household pages** for viewers: search by
 name, email, phone, address or ZIP; household page with contacts, people,
