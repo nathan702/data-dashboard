@@ -259,6 +259,13 @@ Cloud Run → Jobs → customers-ingest → Logs. Every deploy also runs the job
 self-check (each BigQuery query it uses, on a scratch table with one made-up
 row); a failure fails the deploy.
 
+One run at a time: a run that starts while another is still going (say, one
+started by hand during the long first read) logs `ingest skipped` /
+`already_running` and stops cleanly. Contacts are written in batches of 5,000,
+because BigQuery allows only about 5 changes to one table every 10 seconds; a
+rate-limit error is waited out and tried again. A run cut off at its 20-minute
+limit logs status `partial` and the next run carries on.
+
 **New connector secrets** (for example a second FareHarbor company's keys)
 are readable by the connectors only once they're granted: run
 `bash infra/setup.sh` again after storing them (it grants every `fareharbor-*`

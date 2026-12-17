@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { selfCheck } from "../job.js";
+import { ingest, selfCheck } from "../job.js";
+import { isRateLimit } from "../bigqueryStore.js";
 import { makeLogger } from "../log.js";
 import { emailRemovalHash } from "../removal.js";
 import { MemorySecrets } from "../secrets.js";
@@ -118,6 +119,31 @@ describe("FareHarbor contacts run", () => {
     expect((await store.all("fareharbor")).map((r) => r.sourceId)).not.toContain("calleva:b2");
   });
 
+  it("writes in batches, not once per page, to stay under BigQuery's per-table limit", async () => {
+    const store = new MemoryContactStore();
+    const writes: number[] = [];
+    const upsert = store.upsert.bind(store);
+    store.upsert = async (src, recs) => (writes.push(recs.length), upsert(src, recs));
+    const big = Array.from({ length: 6200 }, (_, i) =>
+      booking(`g${i}`, new Date(Date.parse("2022-01-01T00:00:00Z") + i * 60_000).toISOString(), { name: `Guest Number${i}`, email: `g${i}@example.com` }),
+    );
+    const res = await reader(store, fakeApi({ calleva: big })).run();
+    expect(res.status).toBe("ok");
+    expect(writes).toEqual([5000, 1200]); // 62 pages, 2 writes
+    expect(await store.all("fareharbor")).toHaveLength(6200);
+    expect(await store.getCursor("fareharbor:new:calleva")).toBe(big[6199]!.created_at);
+  });
+
+  it("a run that's out of time writes nothing half-done and says partial", async () => {
+    const store = new MemoryContactStore();
+    const r = new FareharborContacts({
+      secrets: new MemorySecrets(SECRETS), store, log: makeLogger(() => {}), pseudonymizationKey: KEY,
+      fetchImpl: fakeApi({ calleva: many }).fetchImpl, sleep: async () => {}, budgetMs: -1,
+    });
+    expect((await r.run()).status).toBe("partial");
+    expect(await store.getCursor("fareharbor:new:calleva")).toBeNull();
+  });
+
   it("reports not connected without companies or keys", async () => {
     const store = new MemoryContactStore();
     const r = new FareharborContacts({ secrets: new MemorySecrets({}), store, log: makeLogger(() => {}), pseudonymizationKey: KEY });
@@ -146,5 +172,41 @@ describe("deploy self-check", () => {
       throw new Error("Query error: Unrecognized name: kye at [1:8]");
     };
     expect(await selfCheck(store, makeLogger(() => {}))).toBe(false);
+  });
+});
+
+describe("one run at a time", () => {
+  it("skips cleanly while another run holds the lock, and runs once the lock is stale", async () => {
+    const store = new MemoryContactStore();
+    const lines: string[] = [];
+    const secrets = new MemorySecrets({ "pseudonymization-key": KEY });
+    await store.setCursor("lock:ingest", new Date(Date.now() - 5 * 60_000).toISOString());
+    expect(await ingest(secrets, store, makeLogger((l) => lines.push(l)))).toBe(true);
+    expect(lines.join("\n")).toMatch(/already_running/);
+    expect(lines.join("\n")).not.toMatch(/contacts ingested/);
+
+    lines.length = 0;
+    await store.setCursor("lock:ingest", new Date(Date.now() - 60 * 60_000).toISOString());
+    expect(await ingest(secrets, store, makeLogger((l) => lines.push(l)))).toBe(true);
+    expect(lines.join("\n")).toMatch(/contacts ingested/);
+    expect(await store.getCursor("lock:ingest")).toBe(""); // released
+  });
+
+  it("releases the lock when the run fails", async () => {
+    const store = new MemoryContactStore();
+    store.removalHashes = async () => {
+      throw new Error("boom");
+    };
+    expect(await ingest(new MemorySecrets({ ...SECRETS, "pseudonymization-key": KEY }), store, makeLogger(() => {}))).toBe(false);
+    expect(await store.getCursor("lock:ingest")).toBe("");
+  });
+});
+
+describe("BigQuery rate limits", () => {
+  it("are recognized so the query is tried again", () => {
+    expect(isRateLimit(new Error("Exceeded rate limits: too many table update operations for this table."))).toBe(true);
+    expect(isRateLimit({ message: "x", errors: [{ reason: "rateLimitExceeded" }] })).toBe(true);
+    expect(isRateLimit(new Error("Unrecognized name: kye"))).toBe(false);
+    expect(isRateLimit(null)).toBe(false);
   });
 });
