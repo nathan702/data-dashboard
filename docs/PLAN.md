@@ -293,6 +293,10 @@ unmatched is "Unassigned" and flagged.
     emails in the warehouse" rule, limited to its own locked-down dataset. A
     colleague who will use it has a list of wishes (a shared Claude artifact)
     to fold into that design.
+    **Privacy design signed off and build plan agreed** (December 2026):
+    `docs/CUSTOMER_DATABASE.md` (what's stored, access, retention, removal,
+    matching, email sync, and the build by session and pull request).
+    Session 1 under way: datasets and accounts.
 16. **Intranet with single sign-on**: launcher at `tools.calleva.org` (the
     webmaster delegates that subdomain with one NS record); apps at
     `<app>.tools.calleva.org`, each in its own Firebase project with automatic

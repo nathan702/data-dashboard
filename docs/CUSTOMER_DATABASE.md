@@ -33,7 +33,7 @@ wants to do. Each wish is listed with where it fits in this plan.
 | 9 | **Marketing calendar**: key dates, campaigns, ad deadlines, each linked to an audience | Not part of item 15. A shared calendar, or HubSpot's marketing calendar, does this better |
 | 10 | **Program health**: retention per program (Protect / Grow / Focus) | Already on the dashboard (Returning families, report builder). A program view of it could be a dashboard item |
 | 11 | **Overview**: household counts, overlap between business lines, ages, regions, distance, store categories, River School classes, first season | Phase 4, as counts on the audience page. Most of these are already dashboard reports |
-| 12 | **Data sources**: imports refreshed by hand every quarter; Square, "Gazebo → Hubstop" (school programs, horseback) and Emma (unsubscribes, opens, clicks) planned | Automatic syncs replace the quarterly exports. Gazebo/Hubstop isn't on item 15's list yet: add it later if wanted |
+| 12 | **Data sources**: imports refreshed by hand every quarter; Square, HubSpot (school programs, horseback) and Emma (unsubscribes, opens, clicks) planned | Automatic syncs replace the quarterly exports. HubSpot is Phase 3 |
 
 ## 2. Contact data by source
 
@@ -350,8 +350,7 @@ per-person sends, opens and clicks from Emma. 5b: dry runs. 5c: live adds to
 Emma groups, with the ceiling. 5d: campaigns entered by hand for other
 channels, and registrations matched back.
 
-**Phase 6 — later, each needs its own OK:** suggested next actions (rules),
-Gazebo/Hubstop.
+**Phase 6 — later, needs its own OK:** suggested next actions (rules).
 
 ## 10. Repository and website
 
@@ -381,7 +380,7 @@ self-check. BigQuery stores the results and serves lookups and audiences.
 
 ### Session 1 — foundations (Phase 1)
 
-**PR 1 · Infrastructure.** `infra/setup.sh`: datasets `raw_contacts`,
+**PR 1 · Infrastructure** (built; see SETUP.md → Customer database). `infra/setup.sh`: datasets `raw_contacts`,
 `customers`, `customers_admin` (2-day time travel on `raw_contacts`); service
 accounts `customers-ingest`, `customers-build`, `customers-api`,
 `customers-sync` with the grants in 3.2; `dashboard-connectors` changed from
@@ -485,5 +484,5 @@ after-run check that alerts admins.
 
 ### Later (each needs its own OK)
 
-Suggested next actions (rules), Gazebo/Hubstop.
+Suggested next actions (rules).
 
