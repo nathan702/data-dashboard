@@ -216,6 +216,42 @@ so reports can't reach anything else. Saved reports live in Firestore
 `config/programFamilies` and `config/schools` (schools added by hand, and
 each spelling an admin has settled).
 
+## Customer database
+
+Roadmap item 15; the design, privacy rules and build plan are in
+`CUSTOMER_DATABASE.md`. It's the one place names and contact details are
+stored, so it has its own datasets and accounts, apart from the dashboard's.
+
+**Set up (once, and again after a change to `infra/setup.sh`):** run
+`bash infra/setup.sh` in Cloud Shell (section 2). The deployer account can't
+create datasets or accounts, so this isn't done by merging. It creates:
+
+- Datasets `raw_contacts` (what the sources send, 2 days of time travel),
+  `customers` (people and households) and `customers_admin` (notes, removals,
+  merge rules, access log). BigQuery normally lets every project viewer read a
+  new dataset and every editor write to it; the script removes those two
+  defaults, so only the accounts below and project owners have access.
+- Accounts `customers-ingest`, `customers-build`, `customers-api` and
+  `customers-sync`, each with only what it needs (CUSTOMER_DATABASE.md 3.2).
+  The dashboard's accounts get no access to these datasets.
+- Per-secret access for `dashboard-connectors` in place of its old
+  project-wide access, so it can't read the customer database's keys.
+
+At the end the script lists everyone with a project-level role that can
+read every dataset (owners, editors, viewers, BigQuery admins). Only the
+people meant to see customer data should be on it; give anyone else
+narrower roles.
+
+**After running it:** open **Data status** within 15 minutes and check every
+connected source still syncs. The connectors treat a secret they can't read
+as "not connected", so a source showing Not connected means it lost access:
+send me its name.
+
+**New connector secrets** (for example a second FareHarbor company's keys)
+are readable by the connectors only once they're granted: run
+`bash infra/setup.sh` again after storing them (it grants every `fareharbor-*`
+secret and the list in `CONN_SECRETS`).
+
 ## Connecting sources
 
 Credentials are stored in Secret Manager and read by the connectors on every
