@@ -14,6 +14,8 @@ import type { ContactRecord } from "./types.js";
  *   (Campminder's contacts sheet, then FareHarbor bookings).
  * - "build" (the customers-build job, hourly at :25): matching, raw_contacts →
  *   the customers tables (match/build.ts). "build-selfcheck" (each deploy).
+ * - "api-selfcheck" (each deploy, the customers-api-check job, as the
+ *   customers-api account): every query the API runs (api/selfCheck.ts).
  * - "selfcheck" (each deploy): runs every BigQuery query ingestion uses
  *   against a scratch table with one made-up row, and fails if any is
  *   rejected. Prints counts only.
@@ -137,6 +139,24 @@ export async function ingest(secrets: SecretStore, store: ContactStore, log: Log
   return ok;
 }
 
+async function runApiSelfCheck(projectId: string, location: string, log: Logger) {
+  // Loaded only for this step: the other jobs don't use Firebase.
+  const { initializeApp } = await import("firebase-admin/app");
+  const { getFirestore } = await import("firebase-admin/firestore");
+  const { FirestoreAccessList } = await import("./api/firestoreAccess.js");
+  const { BigQueryAdminStore, BigQueryPreviewStore } = await import("./api/bigqueryStore.js");
+  const { apiSelfCheck } = await import("./api/selfCheck.js");
+  return apiSelfCheck(
+    {
+      preview: new BigQueryPreviewStore(projectId, location),
+      admin: new BigQueryAdminStore(projectId, location),
+      scratch: new BigQueryAdminStore(projectId, location, "_selfcheck_"),
+      access: new FirestoreAccessList(getFirestore(initializeApp({ projectId }))),
+    },
+    log,
+  );
+}
+
 async function main() {
   const log = makeLogger();
   const projectId = process.env.GCP_PROJECT_ID;
@@ -145,6 +165,7 @@ async function main() {
   const step = process.argv[2] ?? "ingest";
   let ok: boolean;
   if (step === "build") ok = await runBuild(new BigQueryBuildStore(projectId, location), log);
+  else if (step === "api-selfcheck") ok = await runApiSelfCheck(projectId, location, log);
   else if (step === "build-selfcheck") ok = await buildSelfCheck(new BigQueryBuildStore(projectId, location), new BigQueryBuildStore(projectId, location, "_selfcheck_"), log);
   else {
     const store = new BigQueryContactStore(projectId, "raw_contacts", "customers_admin", location);

@@ -56,7 +56,7 @@ export interface MatchLink {
   b: string;
   rule: PersonRule | HouseholdRule;
   blocked: boolean;
-  reason: string | null;
+  reason: BlockedReason | null;
 }
 
 /** What the last build said, per source record: kept so ids survive rebuilds. */
@@ -119,6 +119,18 @@ export interface IdChange {
   reason: "merged" | "split";
 }
 
+/** An email, phone or address left out of matching because too many last names share it. */
+export interface Guard {
+  kind: "email" | "phone" | "address";
+  /** The normalized match key (email, E.164 phone, or street|unit|zip). */
+  value: string;
+  lastNames: number;
+  records: number;
+}
+
+/** Why a link wasn't made. */
+export type BlockedReason = "different_first_names" | "different_last_names" | "missing_name" | "too_many_last_names";
+
 export interface Stat {
   metric: string;
   dimension: string;
@@ -132,6 +144,7 @@ export interface BuildResult {
   members: MemberOut[];
   links: MatchLink[];
   idChanges: IdChange[];
+  guards: Guard[];
   stats: Stat[];
 }
 
@@ -251,13 +264,15 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
     );
     return m;
   };
-  const shared = (m: Map<string, number[]>, label: string) => {
+  const guards: Guard[] = [];
+  const shared = (m: Map<string, number[]>, label: Guard["kind"]) => {
     let n = 0;
     for (const [k, idxs] of m) {
       const names = new Set(idxs.map((i) => nodes[i]!.last).filter(Boolean));
       if (names.size > settings.maxLastNames) {
         m.delete(k);
         idxs.forEach((i) => nodes[i]!.guarded++);
+        guards.push({ kind: label, value: k, lastNames: names.size, records: idxs.length });
         n++;
       }
     }
@@ -275,6 +290,12 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
   const links: MatchLink[] = [];
   const ruleCount = new Map<string, number>();
   const blockedCount = new Map<string, number>();
+  const reasonCount = new Map<BlockedReason, number>();
+  const block = (a: Node, b: Node, rule: MatchLink["rule"], reason: BlockedReason) => {
+    links.push({ a: a.key, b: b.key, rule, blocked: true, reason });
+    blockedCount.set(rule, (blockedCount.get(rule) ?? 0) + 1);
+    reasonCount.set(reason, (reasonCount.get(reason) ?? 0) + 1);
+  };
   const compatibleGroups = (x: number, y: number) => {
     for (const a of names.get(uf.find(x))!) for (const b of names.get(uf.find(y))!) if (!firstNamesCompatible(a, b)) return false;
     return true;
@@ -301,9 +322,12 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
           ruleCount.set(rule, (ruleCount.get(rule) ?? 0) + 1);
         } else {
           if (heads.length) {
+            // The reason is given against the first group sharing the identifier.
             const h = heads[0]!;
-            links.push({ a: nodes[h]!.key, b: nodes[j]!.key, rule, blocked: true, reason: "different_first_names" });
-            blockedCount.set(rule, (blockedCount.get(rule) ?? 0) + 1);
+            const a = nodes[h]!;
+            const b = nodes[j]!;
+            const reason: BlockedReason = extra(a, b) ? "different_first_names" : !a.first || !b.first ? "missing_name" : "different_last_names";
+            block(a, b, rule, reason);
             sharedBetweenNames.push([h, j]);
           }
           heads.push(j);
@@ -361,8 +385,7 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
     if (hx === hy) return;
     const merged = new Set([...hhNames.get(hx)!, ...hhNames.get(hy)!]);
     if (merged.size > settings.maxLastNames) {
-      links.push({ a: nodes[x]!.key, b: nodes[y]!.key, rule, blocked: true, reason: "too_many_last_names" });
-      blockedCount.set(rule, (blockedCount.get(rule) ?? 0) + 1);
+      block(nodes[x]!, nodes[y]!, rule, "too_many_last_names");
       return;
     }
     const root = huf.union(hx, hy);
@@ -494,8 +517,9 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
   const sizes = people.map((p) => p.recordCount).sort((a, b) => b - a);
   sizes.slice(0, 5).forEach((s, i) => stat("largest_person_records", String(i + 1), s));
   households.map((h) => h.memberCount).sort((a, b) => b - a).slice(0, 5).forEach((s, i) => stat("largest_household_members", String(i + 1), s));
+  for (const reason of ["different_first_names", "different_last_names", "missing_name", "too_many_last_names"] as const) stat("blocked_reasons", reason, reasonCount.get(reason) ?? 0);
   stat("id_changes", "person", pIds.changes.length);
   stat("id_changes", "household", hIds.changes.length);
 
-  return { sourceRecords, people, households, members, links, idChanges: [...pIds.changes, ...hIds.changes], stats };
+  return { sourceRecords, people, households, members, links, idChanges: [...pIds.changes, ...hIds.changes], guards, stats };
 }

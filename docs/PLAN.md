@@ -296,7 +296,9 @@ unmatched is "Unassigned" and flagged.
     **Privacy design signed off and build plan agreed** (December 2026):
     `docs/CUSTOMER_DATABASE.md` (what's stored, access, retention, removal,
     matching, email sync, and the build by session and pull request).
-    Session 1 under way: datasets and accounts.
+    PRs 1–6 built: datasets and accounts, Campminder and FareHarbor
+    contacts, the matching build, and the Customers tab with the admins'
+    match preview (access list in Firestore `config/customerAccess`).
 16. **Intranet with single sign-on**: launcher at `tools.calleva.org` (the
     webmaster delegates that subdomain with one NS record); apps at
     `<app>.tools.calleva.org`, each in its own Firebase project with automatic

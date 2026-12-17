@@ -302,8 +302,39 @@ tables; skipped when nothing changed since the last build. Logs counts only
 (`build finished`: records, people, households, people in more than one
 source, links, blocked links, id changes). Every deploy runs its self-check
 (each query and load on `_selfcheck_` scratch tables with made-up people, then
-dropped). Nothing on the website uses these tables until the match preview
-(PR 6).
+dropped). Every deploy also runs one build right after that self-check
+(skipped when nothing changed), so the website reads tables from the
+deployed version.
+
+**Customers tab and API** (`customers-api`, a Cloud Run service deployed
+automatically, as the `customers-api` account; the website sends
+`/customers-api/...` to it). It reads the `customers` tables, writes the
+access log (`customers_admin.access_log`, kept a year) and reads the
+customer access list in Firestore `config/customerAccess`:
+`{ viewers: [...], sensitive: [...], admins: [...] }`. Unlike the
+dashboard's list, **an empty list means nobody**, and the Customers tab
+shows only for people on it. Admins see the **Match preview** (the latest
+build in plain words, lists to check, and person and household pages with
+their source records and the links made or refused) and the **Access**
+page, where they edit the list. Every list or page opened is written to the
+access log (who, when, which list or id, how many rows; never contact
+details). Errors are logged scrubbed: Cloud Run → Services → customers-api
+→ Logs. Every deploy runs its self-check (`customers-api-check` job: every
+query, an access-log row on a scratch table) and checks that the website
+refuses a request with no sign-in.
+
+**First admin (once):** in Cloud Shell, signed in as yourself, run this. It
+adds the account Cloud Shell is signed in with to `admins` and prints only
+the names of the fields saved:
+
+```bash
+curl -sS -X PATCH -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Content-Type: application/json" "https://firestore.googleapis.com/v1/projects/calleva-dashboard/databases/(default)/documents/config/customerAccess?updateMask.fieldPaths=admins" -d "{\"fields\":{\"admins\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"$(gcloud config get-value account 2>/dev/null)\"}]}}}}" | jq -r 'if .fields then "saved: " + (.fields | keys | join(", ")) else "failed: " + (.error.status // "no answer") end'
+```
+
+(Or the Firebase console → Firestore → `config` → add document
+`customerAccess` with an array field `admins` holding your email.) Reload
+the dashboard: the Customers tab appears. Add everyone else on the Access
+page.
 
 **New connector secrets** (for example a second FareHarbor company's keys)
 are readable by the connectors only once they're granted: run

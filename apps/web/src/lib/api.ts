@@ -60,7 +60,7 @@ export class ApiError extends Error {
   }
 }
 
-async function call<T>(path: string, token: string | null, init: { method?: string; body?: unknown } = {}): Promise<T> {
+export async function call<T>(path: string, token: string | null, init: { method?: string; body?: unknown } = {}): Promise<T> {
   const res = await fetch(path, {
     method: init.method ?? "GET",
     headers: {
