@@ -27,6 +27,12 @@ const PAGE = 100;
 const OVERLAP_MS = 10 * 60_000;
 const WEEK_MS = 7 * 86_400_000;
 const MIN_REQUEST_GAP_MS = 110;
+/**
+ * Contacts held in memory before they're written. BigQuery allows only about
+ * 5 changes to one table every 10 seconds, and each write changes several
+ * tables, so writing every 100-booking page went over that limit.
+ */
+const FLUSH_AT = 5000;
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
@@ -155,13 +161,26 @@ export class FareharborContacts {
   }
 
   /**
-   * Bookings created from `since` on, oldest first, written page by page;
-   * `cursorKey` keeps the newest creation time reached. Returns whether it got to the end.
+   * Bookings created from `since` on, oldest first, written in batches of
+   * FLUSH_AT contacts; `cursorKey` keeps the newest creation time written.
+   * Returns whether it got to the end.
    */
   private async walk(company: string, since: string, cursorKey: string, filter: RemovalFilter, counts: Counts): Promise<boolean> {
     const after = new Date(Date.parse(since) - OVERLAP_MS).toISOString();
+    let batch: ContactRecord[] = [];
+    let newest: string | null = null;
+    // Write what's held, then move the cursor, so a cut-off run re-reads at most one batch.
+    const flush = async () => {
+      if (batch.length) await this.cfg.store.upsert("fareharbor", batch);
+      if (newest) await this.cfg.store.setCursor(cursorKey, newest);
+      batch = [];
+      newest = null;
+    };
     for (let offset = 0; ; offset += PAGE) {
-      if (this.outOfTime()) return false;
+      if (this.outOfTime()) {
+        await flush();
+        return false;
+      }
       const rows = await this.page(company, { created_after: after, sort_by: "created_at", sort_order: "asc", limit: PAGE, offset });
       counts.bookings += rows.length;
       const records = rows.map((r) => contactFromBooking(r, company)).filter((r): r is ContactRecord => r !== null);
@@ -171,10 +190,14 @@ export class FareharborContacts {
       counts.withEmail += kept.filter((r) => r.emails.length).length;
       counts.withPhone += kept.filter((r) => r.phones.length).length;
       counts.withName += kept.filter((r) => r.lastName).length;
-      await this.cfg.store.upsert("fareharbor", kept);
-      const newest = rows.map((r) => str(r.created_at)).filter((t): t is string => !!t && Number.isFinite(Date.parse(t))).pop();
-      if (newest) await this.cfg.store.setCursor(cursorKey, new Date(Date.parse(newest)).toISOString());
-      if (rows.length < PAGE) return true;
+      batch.push(...kept);
+      const last = rows.map((r) => str(r.created_at)).filter((t): t is string => !!t && Number.isFinite(Date.parse(t))).pop();
+      if (last) newest = new Date(Date.parse(last)).toISOString();
+      if (rows.length < PAGE) {
+        await flush();
+        return true;
+      }
+      if (batch.length >= FLUSH_AT) await flush();
     }
   }
 

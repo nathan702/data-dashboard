@@ -57,12 +57,24 @@ export async function selfCheck(store: ContactStore, log: Logger): Promise<boole
   return ok;
 }
 
+const LOCK_KEY = "lock:ingest";
+/** Longer than a run can last (Cloud Run stops it at 30 minutes). */
+const LOCK_MS = 35 * 60_000;
+
 export async function ingest(secrets: SecretStore, store: ContactStore, log: Logger): Promise<boolean> {
   const key = await secrets.get(PSEUDONYMIZATION_SECRET);
   if (!key) {
     log.error("ingest", new Error("the pseudonymization key isn't readable"));
     return false;
   }
+  // One run at a time: two runs writing the same tables go over BigQuery's
+  // per-table limit. A lock older than LOCK_MS is from a run that died.
+  const held = await store.getCursor(LOCK_KEY);
+  if (held && Date.now() - Date.parse(held) < LOCK_MS) {
+    log.info("ingest skipped", { status: "already_running" });
+    return true;
+  }
+  await store.setCursor(LOCK_KEY, new Date().toISOString());
   let ok = true;
   try {
     const fh = await new FareharborContacts({ secrets, store, log, pseudonymizationKey: key }).run();
@@ -70,6 +82,8 @@ export async function ingest(secrets: SecretStore, store: ContactStore, log: Log
   } catch (err) {
     log.error("contacts ingest failed", err, { source: "fareharbor" });
     ok = false;
+  } finally {
+    await store.setCursor(LOCK_KEY, "");
   }
   return ok;
 }

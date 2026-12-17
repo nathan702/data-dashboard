@@ -93,9 +93,22 @@ export class BigQueryContactStore implements ContactStore {
     await this.ensure(source, CONTACT_SCHEMA);
     await this.ensure("_state", STATE_SCHEMA);
   }
+  /** Runs a query, waiting and trying again (up to 5 times) when BigQuery says a rate limit was hit. */
   private async query(sql: string) {
-    const [rows] = await this.bq.query({ query: sql, location: this.location });
-    return rows as Record<string, unknown>[];
+    return this.retrying(async () => {
+      const [rows] = await this.bq.query({ query: sql, location: this.location });
+      return rows as Record<string, unknown>[];
+    });
+  }
+  private async retrying<T>(fn: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        if (attempt >= 5 || !isRateLimit(err)) throw err;
+        await new Promise((r) => setTimeout(r, 2000 * 2 ** attempt));
+      }
+    }
   }
 
   async upsert(source: ContactTable, records: ContactRecord[]): Promise<number> {
@@ -106,12 +119,14 @@ export class BigQueryContactStore implements ContactStore {
     try {
       const file = join(dir, "rows.json");
       await writeFile(file, records.map((r) => JSON.stringify(toRow(r, seenAt))).join("\n"));
-      await this.table(stagingName).load(file, {
-        sourceFormat: "NEWLINE_DELIMITED_JSON",
-        writeDisposition: "WRITE_TRUNCATE",
-        createDisposition: "CREATE_IF_NEEDED",
-        schema: { fields: CONTACT_SCHEMA },
-      });
+      await this.retrying(() =>
+        this.table(stagingName).load(file, {
+          sourceFormat: "NEWLINE_DELIMITED_JSON",
+          writeDisposition: "WRITE_TRUNCATE",
+          createDisposition: "CREATE_IF_NEEDED",
+          schema: { fields: CONTACT_SCHEMA },
+        }),
+      );
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -165,4 +180,12 @@ export class BigQueryContactStore implements ContactStore {
     const rows = await this.query(`SELECT DISTINCT hash FROM \`${this.adminDataset}.removals\` WHERE hash IS NOT NULL`);
     return rows.map((r) => String(r.hash));
   }
+}
+
+/** BigQuery's "Exceeded rate limits" / rateLimitExceeded errors, which pass after a short wait. */
+export function isRateLimit(err: unknown): boolean {
+  const e = err as { message?: unknown; errors?: { reason?: unknown }[]; code?: unknown } | null;
+  const text = typeof e?.message === "string" ? e.message : "";
+  const reasons = Array.isArray(e?.errors) ? e.errors.map((x) => x?.reason) : [];
+  return /rate limit/i.test(text) || reasons.includes("rateLimitExceeded") || e?.code === 429;
 }
