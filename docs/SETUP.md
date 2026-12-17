@@ -248,7 +248,23 @@ as "not connected", so a source showing Not connected means it lost access:
 send me its name.
 
 **Contact ingestion** (`customers-ingest`, a Cloud Run job at :50 past every
-hour, deployed automatically). FareHarbor: each booking's contact block (name,
+hour, deployed automatically). Campminder: the "CRM export" report, which
+the campminder-sync robot writes each morning to its own sheet (tab
+`Contacts`). The sheet is shared with the robot (Editor) and with
+`customers-ingest@calleva-dashboard.iam.gserviceaccount.com` (Viewer) only;
+its id is in the secret `campminder-contacts-sheet-id`. Each camper is stored
+as `person:<PersonID>` with birth year only (never the birth date), and each
+parent as `household:<Household ID>:F1P1` … `:F2P2` with name, email, cell
+phone (plus the home phone for family 1) and that family's address. F2
+parents belong to household `<Household ID>:F2`, the alternate home. Latest
+copy only: people no longer in the report are deleted, an unchanged sheet is
+skipped, and a sheet with under half the people stored is skipped as
+mid-rewrite (status `too_few`). A column the reader expects but can't find is
+logged by name (`contacts column missing`); a missing PersonID, Primary
+Childhood ID, First Name or Last Name column stops the Campminder part.
+Every deploy checks the sheet can be read and has those columns.
+
+FareHarbor: each booking's contact block (name,
 email, phone, "subscribe to email updates") into `raw_contacts.fareharbor`, one
 row per booking, using the existing FareHarbor keys; everything since 2019 on
 the first runs (resuming where each stops), new bookings after that, and every
@@ -263,7 +279,11 @@ One run at a time: a run that starts while another is still going (say, one
 started by hand during the long first read) logs `ingest skipped` /
 `already_running` and stops cleanly. Contacts are written in batches of 5,000,
 because BigQuery allows only about 5 changes to one table every 10 seconds; a
-rate-limit error is waited out and tried again. A run cut off at its 20-minute
+rate-limit error is waited out and tried again. Bookings are paged by creation time
+(each page asks for bookings after the last one read), not by large offsets,
+which FareHarbor answered with timeouts (HTTP 504); a timeout is retried for
+about 2.5 minutes. One company failing doesn't stop the others (logged as
+`fareharbor company failed`, counted in `companiesFailed`). A run cut off at its 20-minute
 limit logs status `partial` and the next run carries on.
 
 **New connector secrets** (for example a second FareHarbor company's keys)

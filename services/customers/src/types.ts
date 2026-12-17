@@ -30,4 +30,6 @@ export interface ContactRecord {
   sourceHouseholdId?: string | null;
   /** The source's own marketing flag: true = opted in, false = unsubscribed, null = unknown. */
   emailConsent?: boolean | null;
+  /** Campers only: year of birth (the full birth date is never stored). */
+  birthYear?: number | null;
 }

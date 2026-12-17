@@ -398,12 +398,14 @@ Cloud Run job is deployed from PR 3, when it first has work to do.
 
 ### Session 2 — contact ingestion (Phase 1)
 
-**PR 3 · Campminder contacts.** Reads the new contacts sheet into
-`raw_contacts.campminder` (latest copy only); birth date turned into age and
-birth year on import.
-- *You, before merge:* the new Campminder report and sheet (columns in
-  section 2), shared with `customers-ingest` as Viewer; I add its id to
-  `infra/config.sh`.
+**PR 3 · Campminder contacts** (built). Reads the "CRM export" report (all
+of Campminder, any year), which the campminder-sync robot writes to its own
+sheet, into `raw_contacts.campminder` (latest copy only), in the same hourly
+`customers-ingest` job. Campers keep birth year only (age is worked out from
+it). Parents have no Campminder id in the report, so each is keyed as parent
+1 or 2 of family 1 or 2 of the household; F2 is the alternate home, its own
+household. The sheet id is in the secret `campminder-contacts-sheet-id`; the
+deploy self-check reads the header row.
 
 **PR 4 · FareHarbor contacts** (built). Booking contact blocks into
 `raw_contacts.fareharbor`, keyed by company and booking id, by the

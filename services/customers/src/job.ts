@@ -1,20 +1,22 @@
 import { BigQueryContactStore } from "./bigqueryStore.js";
 import { makeLogger, type Logger } from "./log.js";
 import { SecretManagerStore, type SecretStore } from "./secrets.js";
+import { CampminderContacts, checkContactsSheet, type SheetReader } from "./sources/campminder.js";
 import { FareharborContacts } from "./sources/fareharbor.js";
 import type { ContactStore } from "./store.js";
 import type { ContactRecord } from "./types.js";
 
 /**
  * The customers-ingest Cloud Run job. Steps (the job's argument):
- * - "ingest" (default, hourly): every contact source that's ready.
+ * - "ingest" (default, hourly): every contact source that's ready
+ *   (Campminder's contacts sheet, then FareHarbor bookings).
  * - "selfcheck" (each deploy): runs every BigQuery query ingestion uses
  *   against a scratch table with one made-up row, and fails if any is
  *   rejected. Prints counts only.
  */
 export const PSEUDONYMIZATION_SECRET = "pseudonymization-key";
 
-export async function selfCheck(store: ContactStore, log: Logger): Promise<boolean> {
+export async function selfCheck(store: ContactStore, log: Logger, sheet?: { secrets: SecretStore; reader?: SheetReader }): Promise<boolean> {
   const probe: ContactRecord = {
     source: "fareharbor",
     sourceId: "selfcheck:probe-1",
@@ -26,6 +28,7 @@ export async function selfCheck(store: ContactStore, log: Logger): Promise<boole
     address: { line1: "1 Example St", line2: "Apt 1", city: "Poolesville", state: "MD", zip: "20837" },
     sourceHouseholdId: "hh-probe",
     emailConsent: true,
+    birthYear: 2015,
   };
   const checks: Array<[string, () => Promise<boolean>]> = [
     ["tables_exist_or_created", async () => (await store.ensureTables("selfcheck"), true)],
@@ -33,7 +36,7 @@ export async function selfCheck(store: ContactStore, log: Logger): Promise<boole
     ["upsert_replaces", async () => {
       await store.upsert("selfcheck", [{ ...probe, lastName: "Selfcheck-2", emails: [] }]);
       const rows = (await store.all("selfcheck")).filter((r) => r.sourceId === probe.sourceId);
-      return rows.length === 1 && rows[0]!.lastName === "Selfcheck-2" && rows[0]!.emails.length === 0 && rows[0]!.address?.line2 === "Apt 1";
+      return rows.length === 1 && rows[0]!.lastName === "Selfcheck-2" && rows[0]!.emails.length === 0 && rows[0]!.address?.line2 === "Apt 1" && rows[0]!.birthYear === 2015;
     }],
     ["delete_by_id", async () => (await store.deleteIds("selfcheck", [probe.sourceId]), (await store.all("selfcheck")).length === 0)],
     ["cursor_round_trip", async () => {
@@ -43,6 +46,13 @@ export async function selfCheck(store: ContactStore, log: Logger): Promise<boole
     }],
     ["removals_readable", async () => Array.isArray(await store.removalHashes())],
   ];
+  if (sheet) {
+    checks.push(["campminder_sheet_readable", async () => {
+      const status = await checkContactsSheet(sheet.secrets, sheet.reader);
+      if (status === "not_connected") log.warn("campminder contacts not connected", { source: "campminder" });
+      return true;
+    }]);
+  }
   let ok = true;
   for (const [name, run] of checks) {
     try {
@@ -61,7 +71,13 @@ const LOCK_KEY = "lock:ingest";
 /** Longer than a run can last (Cloud Run stops it at 30 minutes). */
 const LOCK_MS = 35 * 60_000;
 
-export async function ingest(secrets: SecretStore, store: ContactStore, log: Logger): Promise<boolean> {
+export interface IngestOptions {
+  /** Tests only: stand-ins for the Sheets API and FareHarbor. */
+  sheetReader?: SheetReader;
+  fetchImpl?: typeof fetch;
+}
+
+export async function ingest(secrets: SecretStore, store: ContactStore, log: Logger, opts: IngestOptions = {}): Promise<boolean> {
   const key = await secrets.get(PSEUDONYMIZATION_SECRET);
   if (!key) {
     log.error("ingest", new Error("the pseudonymization key isn't readable"));
@@ -77,11 +93,22 @@ export async function ingest(secrets: SecretStore, store: ContactStore, log: Log
   await store.setCursor(LOCK_KEY, new Date().toISOString());
   let ok = true;
   try {
-    const fh = await new FareharborContacts({ secrets, store, log, pseudonymizationKey: key }).run();
-    log.info("contacts ingested", { source: "fareharbor", status: fh.status, ...fh.counts });
-  } catch (err) {
-    log.error("contacts ingest failed", err, { source: "fareharbor" });
-    ok = false;
+    // Campminder first: one sheet read, quick; FareHarbor can use the rest of the run.
+    try {
+      const cm = await new CampminderContacts({ secrets, store, log, pseudonymizationKey: key, reader: opts.sheetReader }).run();
+      log.info("contacts ingested", { source: "campminder", status: cm.status, ...cm.counts });
+      if (cm.status === "not_connected") log.warn("campminder contacts not connected", { source: "campminder" });
+    } catch (err) {
+      log.error("contacts ingest failed", err, { source: "campminder" });
+      ok = false;
+    }
+    try {
+      const fh = await new FareharborContacts({ secrets, store, log, pseudonymizationKey: key, fetchImpl: opts.fetchImpl }).run();
+      log.info("contacts ingested", { source: "fareharbor", status: fh.status, ...fh.counts });
+    } catch (err) {
+      log.error("contacts ingest failed", err, { source: "fareharbor" });
+      ok = false;
+    }
   } finally {
     await store.setCursor(LOCK_KEY, "");
   }
@@ -94,7 +121,8 @@ async function main() {
   if (!projectId) throw new Error("GCP_PROJECT_ID is not set");
   const store = new BigQueryContactStore(projectId, "raw_contacts", "customers_admin", process.env.BQ_LOCATION ?? "US");
   const step = process.argv[2] ?? "ingest";
-  const ok = step === "selfcheck" ? await selfCheck(store, log) : await ingest(new SecretManagerStore(projectId), store, log);
+  const secrets = new SecretManagerStore(projectId);
+  const ok = step === "selfcheck" ? await selfCheck(store, log, { secrets }) : await ingest(secrets, store, log);
   process.exitCode = ok ? 0 : 1;
 }
 

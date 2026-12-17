@@ -134,9 +134,9 @@ if [ "$TRANSFORM_OK" != 1 ]; then
   FAILED=1
 fi
 if [ "$CUSTOMERS_OK" = 1 ]; then
-  echo "   ok    customer database: ingestion queries run (raw_contacts)"
+  echo "   ok    customer database: ingestion queries run (raw_contacts), Campminder contacts sheet readable"
 elif [ "$CUSTOMERS_OK" = 0 ]; then
-  echo "   FAIL  customer database: ingestion queries — Logs: Cloud Run → Jobs → customers-ingest → the selfcheck execution"
+  echo "   FAIL  customer database: ingestion queries or Campminder contacts sheet — Logs: Cloud Run → Jobs → customers-ingest → the selfcheck execution"
   FAILED=1
 fi
 CHECK=$(curl -sS --max-time 180 "$API_URL/healthz/deep" || echo '{"ok":false,"checks":[{"name":"reach API","ok":false}]}')
