@@ -71,6 +71,24 @@ export async function selfCheck(store: ContactStore, log: Logger, sheet?: { secr
   return ok;
 }
 
+/**
+ * One-off, run by hand: which fields FareHarbor bookings carry (names and
+ * counts only; see FareharborContacts.survey). Stores nothing.
+ */
+export async function fareharborSurvey(secrets: SecretStore, store: ContactStore, log: Logger, fetchImpl?: typeof fetch): Promise<boolean> {
+  try {
+    const fh = new FareharborContacts({ secrets, store, log, pseudonymizationKey: "x".repeat(32), fetchImpl });
+    const { bookings, fields } = await fh.survey();
+    log.info("fareharbor survey", { source: "fareharbor", bookings, fields: fields.size });
+    const sorted = [...fields.entries()].sort((a, b) => a[0].localeCompare(b[0])).slice(0, 300);
+    for (const [column, c] of sorted) log.info("fareharbor field", { source: "fareharbor", column, ...c });
+    return true;
+  } catch (err) {
+    log.error("fareharbor survey failed", err, { source: "fareharbor" });
+    return false;
+  }
+}
+
 const LOCK_KEY = "lock:ingest";
 /** Longer than a run can last (Cloud Run stops it at 30 minutes). */
 const LOCK_MS = 35 * 60_000;
@@ -133,6 +151,7 @@ async function main() {
     const secrets = new SecretManagerStore(projectId);
     if (step === "selfcheck") ok = await selfCheck(store, log, { secrets });
     else if (step === "ingest") ok = await ingest(secrets, store, log);
+    else if (step === "fareharbor-survey") ok = await fareharborSurvey(secrets, store, log);
     else throw new Error("unknown step");
   }
   process.exitCode = ok ? 0 : 1;

@@ -288,4 +288,81 @@ export class FareharborContacts {
     if (connected === 0) return { status: "not_connected", counts };
     return { status: finished ? "ok" : "partial", counts };
   }
+
+  /**
+   * One-off survey (step "fareharbor-survey"): which fields recent bookings
+   * carry, to see whether guests or waivers hold names or emails. Reads up to
+   * `pages` pages per company from the last year and stores nothing. Logs
+   * only field names (as labels) with counts: how often each appears, has a
+   * value, looks like an email, looks like a phone. Never a value.
+   */
+  async survey(pages = 5): Promise<{ bookings: number; fields: Map<string, FieldCounts> }> {
+    const fields = new Map<string, FieldCounts>();
+    let bookings = 0;
+    const since = new Date((this.cfg.now?.() ?? new Date()).getTime() - 365 * 86_400_000).toISOString();
+    for (const company of await this.companies()) {
+      if (!(await this.token(company))) continue;
+      for (let p = 0; p < pages; p++) {
+        const rows = await this.page(company, { created_after: since, sort_by: "created_at", sort_order: "asc", limit: PAGE, offset: p * PAGE });
+        bookings += rows.length;
+        for (const r of rows) surveyValue(r, "booking", fields, 0);
+        if (rows.length < PAGE) break;
+      }
+    }
+    return { bookings, fields };
+  }
+}
+
+export interface FieldCounts {
+  seen: number;
+  withValue: number;
+  emailLike: number;
+  phoneLike: number;
+}
+
+/** A field path as a log label: lowercase, dots between parts, at most 41 characters (the end kept). */
+export function fieldLabel(path: string): string {
+  const l = path.toLowerCase().replace(/[^a-z0-9.]+/g, "_").replace(/_+/g, "_").replace(/(^|\.)_|_($|\.)/g, "$1$2");
+  const cut = l.length > 41 ? l.slice(-41).replace(/^[^a-z]+/, "") : l;
+  return /^[a-z]/.test(cut) ? cut : `f${cut}`.slice(0, 41);
+}
+
+const EMAIL_LIKE = /[^\s@]+@[^\s@]+\.[a-z]{2,}/i;
+const PHONE_LIKE = /(\d[\s().-]*){10,}/;
+
+/**
+ * Walk a booking, counting each field path. Custom fields are counted under
+ * their own name ("guest_field.<name>" / "booking_field.<name>"), since
+ * that's where a form asking each guest for a name or email would put it.
+ */
+export function surveyValue(v: unknown, path: string, out: Map<string, FieldCounts>, depth: number) {
+  const bump = (label: string, value: unknown) => {
+    const c = out.get(label) ?? { seen: 0, withValue: 0, emailLike: 0, phoneLike: 0 };
+    c.seen++;
+    const text = typeof value === "string" ? value : typeof value === "number" ? String(value) : "";
+    if (text.trim() || (value && typeof value === "object" && Object.keys(value).length)) c.withValue++;
+    if (EMAIL_LIKE.test(text)) c.emailLike++;
+    if (PHONE_LIKE.test(text)) c.phoneLike++;
+    out.set(label, c);
+  };
+  if (depth > 5) return;
+  if (Array.isArray(v)) {
+    for (const item of v) surveyValue(item, path, out, depth + 1);
+    return;
+  }
+  if (v && typeof v === "object") {
+    const o = v as Record<string, unknown>;
+    // A custom field answer: count it by the field's name.
+    const cf = o.custom_field && typeof o.custom_field === "object" ? (o.custom_field as Record<string, unknown>) : null;
+    const cfName = typeof cf?.name === "string" ? cf.name : null;
+    if (cfName && path.endsWith("custom_field_values")) {
+      const scope = path.includes("customers") ? "guest_field" : "booking_field";
+      bump(fieldLabel(`${scope}.${cfName}`), o.display_value ?? o.value ?? o.name);
+    }
+    for (const [k, val] of Object.entries(o)) {
+      const p = `${path}.${k}`;
+      bump(fieldLabel(p), val);
+      if (val && typeof val === "object") surveyValue(val, p, out, depth + 1);
+    }
+  }
 }

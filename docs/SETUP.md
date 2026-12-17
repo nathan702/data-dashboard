@@ -283,7 +283,15 @@ rate-limit error is waited out and tried again. Bookings are paged by creation t
 (each page asks for bookings after the last one read), not by large offsets,
 which FareHarbor answered with timeouts (HTTP 504); a timeout is retried for
 about 2.5 minutes. One company failing doesn't stop the others (logged as
-`fareharbor company failed`, counted in `companiesFailed`). A run cut off at its 20-minute
+`fareharbor company failed`, counted in `companiesFailed`).
+
+To see which fields FareHarbor bookings carry (for example whether guests or
+waivers have names or emails), run the one-off survey. It reads up to 500
+bookings per company from the last year, stores nothing, and logs only field
+names with counts (`seen`, `withValue`, `emailLike`, `phoneLike`), never a
+value: `gcloud run jobs execute customers-ingest --region=us-east1
+--args=services/customers/dist/job.js,fareharbor-survey --wait`, then Logs,
+filtered on `fareharbor field`. A run cut off at its 20-minute
 limit logs status `partial` and the next run carries on.
 
 **Matching build** (`customers-build`, a Cloud Run job at :25 past every hour,
