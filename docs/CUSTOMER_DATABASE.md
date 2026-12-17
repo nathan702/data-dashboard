@@ -96,7 +96,8 @@ readable by the dashboard's accounts.
 | Direct BigQuery access | Project owners only, for repairs. BigQuery's data-access audit logs (on by default) record it |
 
 Every lookup and audience search writes an **access log** row: who, when,
-which person or household they opened, or the audience's filters and
+which person or household they opened, what kind of search and how many
+people it found (never the search text), or the audience's filters and
 count. Never the contact details themselves. Admins can see it.
 
 ### 3.3 What's stored
@@ -510,9 +511,71 @@ button. After signing in, people on the customer access list are asked
 which to open (`/start`); others go straight to the dashboard. `/customers`
 links redirect to `/crm`, `/dashboard` to `/`.
 
-**PR 7 · Search and people / household pages** for viewers: search by
-name, email, phone, address or ZIP; household page with contacts, people,
-activity by season from the marts; access log.
+**PR 7 · Search and person / household pages** (built). For everyone on
+the access list (viewers and up); Search is the CRM's first page, and admins
+keep Match preview and Access. Decisions made while building:
+- *Activity from the marts* (`match/activity.ts`, one way; the marts gain
+  nothing). The build writes `customers.person_activity` and
+  `customers.household_activity` per season and business line: enrolled
+  camp sessions (status EN) through `camper_hash` in
+  `marts.fct_campminder_enrollments`, and FareHarbor bookings (not
+  cancelled) and their guests through `booking_uuid` in
+  `marts.fct_fareharbor_bookings`. A household is the sum over its members
+  (a camper with two homes counts in both), with the campers who had
+  sessions and the household's first and latest season. Rewritten on every
+  hourly run, even when matching is skipped, because the marts change every
+  15 minutes.
+- *The keyed hash matches the marts' hash.* Checked before building: the
+  customer service's `keyedHash` and the connectors' `pseudonymize` are the
+  same function (HMAC-SHA256 of the trimmed, lowercased value) with the same
+  secret (`pseudonymization-key`), and both hash the trimmed Campminder
+  PersonID (a camper's record is `person:<PersonID>`). A test compares the
+  two functions; each deploy's build self-check fails if no camper of the
+  latest build has a session in the marts. The marts' `family_hash` is made
+  from Primary Childhood ID, not Household ID, so households are linked
+  through their campers, never through `family_hash`.
+- *Seasons:* camp sessions by their Campminder season; FareHarbor bookings
+  by the calendar year of the visit (the build account can't read Settings
+  → Seasons in Firestore). That is every FareHarbor line's season, except a
+  Haunted Forest visit after its season's end date, which counts in the
+  calendar year.
+- *Search* (`POST /customers-api/search`, body `{ "q": "…" }`): one box,
+  read as an email (has @), a phone (10 digits, or + and a country code), a
+  ZIP (5 digits or ZIP+4), a street address (starts with a house number; a
+  unit after it or after a comma narrows to that door) or a name ("Jane
+  Smith", "Smith, Jane", or one word for first or last name). Normalized as
+  matching normalizes (email match keys, E.164 phones, USPS street forms,
+  name keys with nicknames and initials; a last name or a first name of 3+
+  letters also matches names that start with it). The build writes these
+  keys per person to `customers.search_keys` (kind, value); a search is an
+  equality or word-prefix lookup there, with fixed SQL per kind and typed
+  parameters. Up to 50 people, with their households and the total found.
+  **POST, not GET** (changed from the plan, agreed): the search text is never
+  in a URL, so it isn't in Cloud Run's or Firebase Hosting's request logs, or
+  in the browser's address bar and history. The page keeps the last search in
+  memory only, so Back from a person returns to the results.
+- *Pages* (`GET /customers-api/person/:id`, `/household/:id`): contacts
+  (emails, phones, address, the sources' email consent), kind, where the
+  person was found, households and role, and activity by season. Household:
+  address, members by role (parents first), activity and first / latest
+  season. **Campers** (decided): first and last name and birth year only, on
+  the household page and their own page (no address or contact fields).
+  Viewers can search by street address (decided). Admins get a "Match
+  details" link to the preview's person and household pages, which moved to
+  `/crm/preview/person/:id` and `/crm/preview/household/:id`.
+- *Access log:* every search (`search`, its kind in `target_id`, people
+  listed in `row_count`; never the text) and every page opened
+  (`person_page`, `household_page`, with the id). A search that can't be read
+  is refused (400) and not logged.
+- *Self-check:* the build's, as `customers-build`: the two marts reads, the
+  hash check above, and activity for the latest real build written to
+  `_selfcheck_` scratch tables whose totals (sessions, bookings, guests) must
+  equal the marts' own counts for the same records, counted in SQL from a
+  scratch table of their keys. The API's, as `customers-api`: each kind of
+  search on the real tables, the largest person found again by their own
+  email and name, and the person and household pages (campers carry no
+  contact fields). `BUILD_VERSION` 3, so the next build reruns and writes
+  `search_keys`.
 
 **PR 8 · Notes, tags, financial aid, removal.** Sensitive access level;
 notes (with 30-day previous versions); admin-managed tag list; financial aid

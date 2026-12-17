@@ -298,13 +298,22 @@ limit logs status `partial` and the next run carries on.
 deployed automatically, as the `customers-build` account). Reads every
 `raw_contacts` table, joins records into people and households
 (docs/CUSTOMER_DATABASE.md, section 4 and PR 5), and replaces the `customers`
-tables; skipped when nothing changed since the last build. Logs counts only
+tables, with the search keys; skipped when nothing changed since the last
+build. Then, on every run, it joins in activity from the marts (camp
+sessions by camper hash, FareHarbor bookings by booking id; PR 7) and
+replaces `person_activity` and `household_activity`. It reads the
+`pseudonymization-key` secret for the camper hashes. Logs counts only
 (`build finished`: records, people, households, people in more than one
-source, links, blocked links, id changes). Every deploy runs its self-check
-(each query and load on `_selfcheck_` scratch tables with made-up people, then
-dropped). Every deploy also runs one build right after that self-check
-(skipped when nothing changed), so the website reads tables from the
-deployed version.
+source, links, blocked links, id changes; `activity refreshed`: rows, camper
+and booking records, how many were found in the marts, sessions, bookings,
+guests). Every deploy runs its self-check (each query and load on
+`_selfcheck_` scratch tables with made-up people; activity for the latest
+build on scratch tables, whose totals must equal the marts' own counts for the
+same records; then dropped). If it fails at `camper_hashes_found`, no camper
+of the latest build was found in the marts: the two services' hashes don't
+agree, so send me the step name. Every deploy also runs one build right after
+that self-check (matching skipped when nothing changed), so the website reads
+tables from the deployed version.
 
 **CRM and its API** (`customers-api`, a Cloud Run service deployed
 automatically, as the `customers-api` account; the website sends
@@ -315,15 +324,22 @@ customer access list in Firestore `config/customerAccess`:
 dashboard's list, **an empty list means nobody**. The CRM is its own mode
 of the site, at `/crm` with its own top bar; people on the list choose
 Dashboard or CRM after signing in and switch with the button at the top
-right, and nobody else sees it. Admins see the **Match preview** (the latest
-build in plain words, lists to check, and person and household pages with
-their source records and the links made or refused) and the **Access**
-page, where they edit the list. Every list or page opened is written to the
-access log (who, when, which list or id, how many rows; never contact
-details). Errors are logged scrubbed: Cloud Run → Services → customers-api
-→ Logs. Every deploy runs its self-check (`customers-api-check` job: every
-query, an access-log row on a scratch table) and checks that the website
-refuses a request with no sign-in.
+right, and nobody else sees it. Everyone on the list gets **Search** (one
+box: a name, email, phone, ZIP or street address; up to 50 people with their
+households) and the **person and household pages** (contacts, households
+and members by role, activity by season; campers show first and last name
+and birth year only). The search text is sent in the request body, so it
+never appears in a URL or a request log. Admins also see the **Match
+preview** (the latest build in plain words, lists to check, and person and
+household pages with their source records and the links made or refused,
+now at `/crm/preview`) and the **Access** page, where they edit the list.
+Every search, list or page opened is written to the access log (who, when,
+which list or id, how many rows; for a search, what kind it was, never what
+was typed; never contact details). Errors are logged scrubbed: Cloud Run →
+Services → customers-api → Logs. Every deploy runs its self-check
+(`customers-api-check` job: every query, including each kind of search and
+both pages on the real tables, and an access-log row on a scratch table) and
+checks that the website refuses a request with no sign-in.
 
 **First admin (once):** in Cloud Shell, signed in as yourself, run this. It
 adds the account Cloud Shell is signed in with to `admins` and prints only

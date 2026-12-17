@@ -296,9 +296,11 @@ unmatched is "Unassigned" and flagged.
     **Privacy design signed off and build plan agreed** (December 2026):
     `docs/CUSTOMER_DATABASE.md` (what's stored, access, retention, removal,
     matching, email sync, and the build by session and pull request).
-    PRs 1–6 built: datasets and accounts, Campminder and FareHarbor
+    PRs 1–7 built: datasets and accounts, Campminder and FareHarbor
     contacts, the matching build, and the CRM (its own mode of the site, at `/crm`) with the admins'
-    match preview (access list in Firestore `config/customerAccess`).
+    match preview (access list in Firestore `config/customerAccess`), and
+    search with person and household pages (activity by season from the
+    marts) for everyone on the list.
 16. **Intranet with single sign-on**: launcher at `tools.calleva.org` (the
     webmaster delegates that subdomain with one NS record); apps at
     `<app>.tools.calleva.org`, each in its own Firebase project with automatic

@@ -4,6 +4,7 @@ import { isRoleAddress, normalizeEmail } from "../normalize/email.js";
 import { firstNamesCompatible, lastNamesMatch, nameKey, tidyName } from "../normalize/name.js";
 import { normalizePhone } from "../normalize/phone.js";
 import type { ContactRecord, ContactSource, PersonKind } from "../types.js";
+import { searchKeys, type SearchKey } from "./search.js";
 
 /**
  * Matching (CUSTOMER_DATABASE.md 4 and the PR 5 plan): source records →
@@ -146,6 +147,8 @@ export interface BuildResult {
   idChanges: IdChange[];
   guards: Guard[];
   stats: Stat[];
+  /** What the CRM's search box can find each person by (search.ts). */
+  searchKeys: SearchKey[];
 }
 
 const KIND_RANK: PersonKind[] = ["camper", "guardian", "customer", "participant", "org_contact"];
@@ -521,5 +524,8 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
   stat("id_changes", "person", pIds.changes.length);
   stat("id_changes", "household", hIds.changes.length);
 
-  return { sourceRecords, people, households, members, links, idChanges: [...pIds.changes, ...hIds.changes], guards, stats };
+  const personOfRecord = new Map(sourceRecords.map((r) => [`${r.source}:${r.sourceId}`, r.personId]));
+  const keys = searchKeys(nodes.map((n) => n.r), (r) => personOfRecord.get(`${r.source}:${r.sourceId}`));
+
+  return { sourceRecords, people, households, members, links, idChanges: [...pIds.changes, ...hIds.changes], guards, stats, searchKeys: keys };
 }

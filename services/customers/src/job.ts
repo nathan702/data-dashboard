@@ -13,7 +13,8 @@ import type { ContactRecord } from "./types.js";
  * - "ingest" (default, hourly): every contact source that's ready
  *   (Campminder's contacts sheet, then FareHarbor bookings).
  * - "build" (the customers-build job, hourly at :25): matching, raw_contacts →
- *   the customers tables (match/build.ts). "build-selfcheck" (each deploy).
+ *   the customers tables (match/build.ts), then activity from the marts
+ *   (match/activity.ts). "build-selfcheck" (each deploy).
  * - "api-selfcheck" (each deploy, the customers-api-check job, as the
  *   customers-api account): every query the API runs (api/selfCheck.ts).
  * - "selfcheck" (each deploy): runs every BigQuery query ingestion uses
@@ -144,11 +145,13 @@ async function runApiSelfCheck(projectId: string, location: string, log: Logger)
   const { initializeApp } = await import("firebase-admin/app");
   const { getFirestore } = await import("firebase-admin/firestore");
   const { FirestoreAccessList } = await import("./api/firestoreAccess.js");
-  const { BigQueryAdminStore, BigQueryPreviewStore } = await import("./api/bigqueryStore.js");
+  const { BigQueryAdminStore, BigQueryCustomersStore } = await import("./api/bigqueryStore.js");
   const { apiSelfCheck } = await import("./api/selfCheck.js");
+  const store = new BigQueryCustomersStore(projectId, location);
   return apiSelfCheck(
     {
-      preview: new BigQueryPreviewStore(projectId, location),
+      preview: store,
+      crm: store,
       admin: new BigQueryAdminStore(projectId, location),
       scratch: new BigQueryAdminStore(projectId, location, "_selfcheck_"),
       access: new FirestoreAccessList(getFirestore(initializeApp({ projectId }))),
@@ -164,9 +167,15 @@ async function main() {
   const location = process.env.BQ_LOCATION ?? "US";
   const step = process.argv[2] ?? "ingest";
   let ok: boolean;
-  if (step === "build") ok = await runBuild(new BigQueryBuildStore(projectId, location), log);
-  else if (step === "api-selfcheck") ok = await runApiSelfCheck(projectId, location, log);
-  else if (step === "build-selfcheck") ok = await buildSelfCheck(new BigQueryBuildStore(projectId, location), new BigQueryBuildStore(projectId, location, "_selfcheck_"), log);
+  if (step === "build" || step === "build-selfcheck") {
+    // The keyed hash links Campminder campers to the marts' camper_hash.
+    const key = await new SecretManagerStore(projectId).get(PSEUDONYMIZATION_SECRET);
+    if (!key) {
+      log.error("build", new Error("the pseudonymization key isn't readable"));
+      ok = false;
+    } else if (step === "build") ok = await runBuild(new BigQueryBuildStore(projectId, location), log, key);
+    else ok = await buildSelfCheck(new BigQueryBuildStore(projectId, location), new BigQueryBuildStore(projectId, location, "_selfcheck_"), log, key);
+  } else if (step === "api-selfcheck") ok = await runApiSelfCheck(projectId, location, log);
   else {
     const store = new BigQueryContactStore(projectId, "raw_contacts", "customers_admin", location);
     const secrets = new SecretManagerStore(projectId);

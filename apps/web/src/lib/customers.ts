@@ -1,5 +1,8 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
+  CrmHouseholdDetail,
+  CrmPersonDetail,
+  CrmSearchResponse,
   CustomerAccessList,
   CustomerAccessResponse,
   CustomersMeResponse,
@@ -52,6 +55,32 @@ export function usePreviewPerson(id: string | undefined) {
 
 export function usePreviewHousehold(id: string | undefined) {
   return useCustomersApi<PreviewHouseholdDetail>(!!id, ["household", id], `/preview/household/${encodeURIComponent(id ?? "")}`);
+}
+
+/**
+ * One search (viewers and up). The text goes in a POST body, never a URL, so
+ * it isn't in request logs or the browser's history. Each search is written
+ * to the access log (its kind and count), so a result is kept for its minute
+ * instead of being asked for again.
+ */
+export function useCrmSearch(q: string) {
+  const { getToken, status } = useAuth();
+  return useQuery({
+    queryKey: ["customers", "search", q],
+    queryFn: async () => call<CrmSearchResponse>(`${BASE}/search`, await getToken(), { method: "POST", body: { q } }),
+    enabled: q.length > 0 && status === "signed_in",
+    staleTime: Infinity,
+    gcTime: 60_000,
+    retry: (count, err) => !(err instanceof ApiError && err.status < 500) && count < 2,
+  });
+}
+
+export function useCrmPerson(id: string | undefined) {
+  return useCustomersApi<CrmPersonDetail>(!!id, ["crm-person", id], `/person/${encodeURIComponent(id ?? "")}`);
+}
+
+export function useCrmHousehold(id: string | undefined) {
+  return useCustomersApi<CrmHouseholdDetail>(!!id, ["crm-household", id], `/household/${encodeURIComponent(id ?? "")}`);
 }
 
 export function useCustomerAccess() {

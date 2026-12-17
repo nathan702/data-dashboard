@@ -12,14 +12,14 @@ export const DEMO_CONTACTS: ContactRecord[] = [
   // Brightwater: two parents, a camper, the same people in FareHarbor and Shopify.
   { source: "campminder", sourceId: "cm-1001", kind: "guardian", firstName: "Alexandra", lastName: "Brightwater", emails: ["Alex.Brightwater@example.com"], phones: ["(202) 555-0101"], address: addr("12 Heron Lane"), sourceHouseholdId: "hh-501" },
   { source: "campminder", sourceId: "cm-1002", kind: "guardian", firstName: "Thomas", lastName: "Brightwater", emails: ["tom.b@example.org"], phones: ["202-555-0102"], address: addr("12 Heron Ln."), sourceHouseholdId: "hh-501" },
-  { source: "campminder", sourceId: "cm-1003", kind: "camper", firstName: "Juniper", lastName: "Brightwater", emails: [], phones: [], address: addr("12 Heron Lane"), sourceHouseholdId: "hh-501" },
+  { source: "campminder", sourceId: "person:1003", kind: "camper", firstName: "Juniper", lastName: "Brightwater", emails: [], phones: [], address: addr("12 Heron Lane"), sourceHouseholdId: "hh-501", birthYear: 2016 },
   { source: "fareharbor", sourceId: "fh-9001", kind: "customer", firstName: "Alex", lastName: "Brightwater", emails: ["alex.brightwater+mhf@example.com"], phones: [], address: null, emailConsent: true },
   { source: "shopify", sourceId: "sh-7001", kind: "customer", firstName: "Tom", lastName: "Brightwater", emails: [], phones: ["+1 202 555 0102"], address: addr("12 Heron Lane"), emailConsent: false },
 
   // Okonkwo-Reyes: a camper with two households (separated parents).
   { source: "campminder", sourceId: "cm-1101", kind: "guardian", firstName: "Ngozi", lastName: "Okonkwo", emails: ["ngozi.okonkwo@example.com"], phones: ["202-555-0111"], address: addr("400 Elm Street", "Apt 3B", "20850", "Rockville"), sourceHouseholdId: "hh-511" },
   { source: "campminder", sourceId: "cm-1102", kind: "guardian", firstName: "Mateo", lastName: "Reyes", emails: ["mateo.reyes@example.org"], phones: ["202-555-0112"], address: addr("77 Quarry Road", null, "20878", "Gaithersburg"), sourceHouseholdId: "hh-512" },
-  { source: "campminder", sourceId: "cm-1103", kind: "camper", firstName: "Ada", lastName: "Okonkwo-Reyes", emails: [], phones: [], address: addr("400 Elm Street", "Apt 3B", "20850", "Rockville"), sourceHouseholdId: "hh-511" },
+  { source: "campminder", sourceId: "person:1103", kind: "camper", firstName: "Ada", lastName: "Okonkwo-Reyes", emails: [], phones: [], address: addr("400 Elm Street", "Apt 3B", "20850", "Rockville"), sourceHouseholdId: "hh-511" },
 
   // Same building, different apartments: must NOT become one household.
   { source: "square", sourceId: "sq-3001", kind: "customer", firstName: "Priya", lastName: "Okonkwo", emails: ["priya.o@example.net"], phones: [], address: addr("400 Elm St", "Apartment 5C", "20850", "Rockville") },
@@ -35,6 +35,31 @@ export const DEMO_CONTACTS: ContactRecord[] = [
   // A school's office address and phone: shared by unrelated people, must not merge them.
   { source: "hubspot", sourceId: "hs-4101", kind: "org_contact", firstName: "Dana", lastName: "Whitlock", emails: ["office@example-school.org"], phones: ["202-555-0190"], address: addr("1 School House Road", null, "20837") },
   { source: "hubspot", sourceId: "hs-4102", kind: "org_contact", firstName: "Lee", lastName: "Marchetti", emails: ["office@example-school.org"], phones: ["202-555-0190"], address: addr("1 School House Road", null, "20837") },
+];
+
+/**
+ * Made-up mart rows for the demo warehouse, as marts.fct_campminder_enrollments
+ * (keyed by the camper's PersonID, hashed when read) and
+ * marts.fct_fareharbor_bookings would give them. Some don't count (cancelled,
+ * waitlisted) and some belong to nobody in DEMO_CONTACTS.
+ */
+export const DEMO_CAMP_SESSIONS: Array<{ personId: string; season: number; businessLine: string; statusCode: string }> = [
+  // Juniper Brightwater: 3 sessions in 2025 (one more cancelled), 2 in 2026, and a school-year program.
+  ...[1, 2, 3].map(() => ({ personId: "1003", season: 2025, businessLine: "camp", statusCode: "EN" })),
+  { personId: "1003", season: 2025, businessLine: "camp", statusCode: "CN" },
+  ...[1, 2].map(() => ({ personId: "1003", season: 2026, businessLine: "camp", statusCode: "EN" })),
+  { personId: "1003", season: 2026, businessLine: "school_year", statusCode: "EN" },
+  // Ada Okonkwo-Reyes (two homes): 2 sessions in 2026, one waitlisted.
+  ...[1, 2].map(() => ({ personId: "1103", season: 2026, businessLine: "camp", statusCode: "EN" })),
+  { personId: "1103", season: 2026, businessLine: "camp", statusCode: "WL" },
+  // A camper with no contact record.
+  ...[1, 2, 3, 4].map(() => ({ personId: "9999", season: 2026, businessLine: "camp", statusCode: "EN" })),
+];
+export const DEMO_BOOKINGS: Array<{ bookingUuid: string; serviceYear: number; businessLine: string; guests: number; status: string }> = [
+  { bookingUuid: "fh-9001", serviceYear: 2025, businessLine: "haunted_forest", guests: 4, status: "booked" },
+  { bookingUuid: "fh-9101", serviceYear: 2026, businessLine: "river_school", guests: 2, status: "booked" },
+  { bookingUuid: "fh-9201", serviceYear: 2024, businessLine: "events", guests: 0, status: "cancelled" },
+  { bookingUuid: "fh-0000", serviceYear: 2026, businessLine: "events", guests: 6, status: "booked" },
 ];
 
 /** Every name, email and phone in the demo data, for checking logs never contain them. */

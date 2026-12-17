@@ -82,6 +82,11 @@ for (const group of NICKNAME_GROUPS) {
   }
 }
 
+/** A first name's known nicknames and full forms (itself included), as name keys. */
+export function nicknamesOf(firstKey: string): string[] {
+  return [...new Set([firstKey, ...(NICKNAMES.get(firstKey) ?? [])])].sort();
+}
+
 /**
  * Could these two first names be the same person? Same name, an initial of
  * the other ("J" ~ "Jane"), a known nickname, or one starting with the other
