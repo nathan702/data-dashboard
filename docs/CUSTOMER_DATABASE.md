@@ -1,0 +1,489 @@
+# Customer database + email sync (roadmap item 15): plan
+
+Status: **privacy design signed off (with the changes below); build plan
+awaiting OK. No code yet.**
+
+Decisions so far:
+- Per-person campaign history, free-text notes and financial aid status
+  **are** stored (3.3), with the safeguards in 3.4.
+- HubSpot **waiver contacts** are imported (section 2).
+- Statuses, filters and audiences are **not** hard-coded: admins define them,
+  and new fields add new filters (section 6). The prototype's look isn't
+  copied: the screens follow the dashboard's plain style.
+- Everyone with an email (customers and families) may be added to the email
+  tool unless unsubscribed; every email has an unsubscribe link.
+- Same Google Cloud project; the screens live on the same website.
+
+## 1. What the colleague's prototype asks for
+
+The prototype ("Calleva Family CRM") is a working page built from one-off
+exports of Campminder, Shopify and FareHarbor. It shows what a marketing user
+wants to do. Each wish is listed with where it fits in this plan.
+
+| # | Wish | Fits? |
+|---|---|---|
+| 1 | **Search households** by parent name, email, child's name, city or ZIP; a household list with filters (status, region, tag) and sorting (most kids, store spend, closest, longest with Calleva) | Phase 2 (lookup) |
+| 2 | **Household page**: parents and their emails, children (first name, age next summer), camp sessions per child for this season and last, River Store spend, order count and categories, FareHarbor bookings (River School classes, farm events / Pizza Night, Haunted Forest tickets and seasons), FareHarbor opt-in, "also in FareHarbor as" with how it matched, which sources it came from | Phases 2–3. Children: first name and age only (see 3.3) |
+| 3 | **Statuses**: Active, New, Lapsed, Past camper, Prospect (Campminder account but never enrolled), Store customer, River School, Farm & events, Haunted Forest visitor | Phase 2, but as admin-defined rules, not fixed (section 6). His list is a starting example |
+| 4 | **Suggested next actions**: rules such as a re-registration reminder, win-back, a child ageing into Explorers / specialty week / High Adventure / LIT, aged out, cross-sell River School, gear, Haunted Forest, Pizza Night, horse programs | Later (Phase 6). Rules only, no AI |
+| 5 | **Free-text notes and tags** per household (VIP, Donor, Scholarship family, Staff family, Board, Alumni parent, School contact, Met in person, Do not email) | Phase 2: notes and admin-managed tags. Financial aid comes from Campminder rather than a hand-set tag |
+| 6 | **Audience builder**: status, program and year, child's age range, store purchases (any / bought a boat / none), camp family or not, FareHarbor activity, region, distance band, tags, flags (camped this year, teen, horse, multi-program, 3+ kids, opted in); 19 saved audiences with live counts; leaves out people with no email and people marked Do not email | Phase 4, with filters generated from a field catalog that grows (section 6). His saved audiences become examples anyone can save, not built-ins |
+| 7 | **Export CSV for Emma** (emails, names, address, children's names and ages, tags) and **Copy emails** | ⚠️ **Conflicts** (3.4): replaced by the email sync, which sends an audience straight to the email tool. No bulk contact downloads |
+| 8 | **Campaign tracking**: name, code, channel, audience frozen on the send date, spend, landing page, opens, clicks, registrations, revenue, ROI, registrations matched back to the audience | Phase 5: who was sent each mailing, opens and clicks per person (from the email tool), audiences frozen on the send date, and registrations matched back |
+| 9 | **Marketing calendar**: key dates, campaigns, ad deadlines, each linked to an audience | Not part of item 15. A shared calendar, or HubSpot's marketing calendar, does this better |
+| 10 | **Program health**: retention per program (Protect / Grow / Focus) | Already on the dashboard (Returning families, report builder). A program view of it could be a dashboard item |
+| 11 | **Overview**: household counts, overlap between business lines, ages, regions, distance, store categories, River School classes, first season | Phase 4, as counts on the audience page. Most of these are already dashboard reports |
+| 12 | **Data sources**: imports refreshed by hand every quarter; Square, "Gazebo → Hubstop" (school programs, horseback) and Emma (unsubscribes, opens, clicks) planned | Automatic syncs replace the quarterly exports. Gazebo/Hubstop isn't on item 15's list yet: add it later if wanted |
+
+## 2. Contact data by source
+
+None of today's connectors keep contact details, and nothing below changes
+them. Contact data comes in through **new, separate ingestion paths**, run as
+a new service account that writes only to the new datasets. Wherever a source
+allows it, they use their own credentials.
+
+| Source | What exists | How we'd get it | New access needed | Missing / caveats |
+|---|---|---|---|---|
+| **Campminder** | Campers: PersonID, name, birth date, home address. Parents (F1P1, F1P2, and F2P1, F2P2 for a second household): name, email, phones. Household ID | A **second report** written by the existing automation to a **new Google Sheet** ("Campminder contacts"), shared only with the new account. The current sheet and its connector stay as they are | Add these columns to the new report: Household ID, camper first and last name, birth date (turned into an age on import, then dropped), Addr1, **Addr2 (apartment)**, City, State, ZIP; for each parent F1P1–F2P2: first and last name, email, cell phone, home phone. Campminder's API is an alternative, but it's a separately licensed partner API, so the sheet is simpler | Email opt-out: Campminder has no marketing-consent field I can rely on. Prospects (an account but never enrolled) appear only if the report includes them |
+| **FareHarbor** | Each booking's contact: one full-name field, email, phone, and whether they ticked "subscribe to email updates". No address | The same External API the dashboard already uses: re-read bookings and keep only the `contact` block, keyed by booking id | None. The same API keys cover it; the new account is given read access to those two secrets | The name is one string (splitting it into first and last is a best guess). Custom-field answers (participants' names, notes) are never read. No address, so no address matching |
+| **Square** | Customer directory: given and family name, email, phone, address, and an `email_unsubscribed` preference. Orders and payments carry a `customer_id` when a customer is attached | Customers API (`ListCustomers` / `SearchCustomers`), linked to orders by `customer_id` | A **new Square application** with its own production access token, in a new secret. Square personal access tokens can't be limited to one permission, so this token is as powerful as the existing one; the gain is that only the new account can read it. (An OAuth app limited to `CUSTOMERS_READ` + `ORDERS_READ` is possible but much more work) | Most Farm Store and concession sales have no customer attached (cash, a card with no receipt email), so Square adds fewer people than its sales numbers suggest |
+| **Shopify** | Customers: first and last name, email, phone, default address, email and SMS marketing consent. Orders point to a customer | Admin GraphQL `customers` query, plus each order's customer id | A **second Dev Dashboard app** ("Customer database") with `read_customers` and `read_orders` (+ `read_all_orders` for full history), and **protected customer data access** at Level 2 (name, email, phone, address), declared in the app's settings. The existing dashboard app keeps its current scopes | Guest checkouts still have a customer record with the email. Full order history needs Shopify's `read_all_orders` approval again for the new app |
+| **HubSpot** | Contacts: name, email, phone, address, linked to deals. Subscription status via the communication preferences API | CRM contacts API, plus deal-to-contact associations | A **second service key** with `crm.objects.contacts.read` (+ `communication_preferences.read` if HubSpot's opt-outs should count too). The existing key stays deals-only | Most deal contacts are teachers and school staff (Education Programs, CHAPs group bookings), not families: kept as people of type "organization contact", outside households, unless chosen on purpose |
+| **HubSpot waivers** | Waiver contacts, brought into HubSpot from elsewhere and kept **only as contacts**: identified by contact properties, associated with programs and companies, and with their parents through **association labels** | CRM contacts API filtered by the waiver properties; associations API (v4) for the labelled parent links and the program / company links. The parent labels give households directly (participant ↔ parent) | Covered by the same second key: `crm.objects.contacts.read` and `crm.objects.companies.read`, plus `crm.objects.custom.read` and `crm.schemas.custom.read` if "programs" is a custom object. Which properties mark a waiver contact, which properties are kept and which labels mean "parent" are chosen on Settings, from HubSpot's own lists | Waiver properties may include medical, allergy and emergency-contact answers: only allow-listed properties are kept (name, email, phone, address, date signed, which waiver, participant age), everything else is dropped. Emergency contacts aren't imported unless decided |
+| **Emma** (email tool) | Members: email, name fields, status (active / opted out / error), groups; mailings with opens and clicks | Emma API: account id plus public and private API keys | New secrets `emma-account-id`, `emma-public-key`, `emma-private-key`, readable only by the sync account. Read access first; write (add members to a group) only in Phase 5 | **To check before Phase 5:** that the API (now under Marigold) still offers these endpoints, and how a bulk import treats addresses that already opted out. Built behind an "email tool" interface so it can be swapped for another tool |
+
+**One finding about today's setup:** `infra/setup.sh` gives
+`dashboard-connectors` *project-wide* Secret Manager access, so it could read
+any new secret, including the contact-source and Emma keys. Phase 1 changes it
+to access per secret (the same secrets it uses now), so no new secret is
+readable by the dashboard's accounts.
+
+## 3. Privacy design (signed off)
+
+### 3.1 Where it lives
+
+- **BigQuery, the same Google Cloud project, three new datasets**, separate
+  from `raw_*`, `staging` and `marts`:
+  - `raw_contacts`: what each source sent, **latest copy only** (overwritten on
+    each sync, not versioned like `raw_*`), so old addresses and numbers don't
+    pile up. Time travel set to the 2-day minimum.
+  - `customers`: the rebuilt people, households, links and summaries.
+  - `customers_admin`: merge rules, removals (as keyed hashes, see 3.6),
+    access log, sync log.
+- Nothing about contact data is written to the existing datasets, Firestore,
+  logs or Slack. The existing privacy rules don't change.
+- Activity (camp sessions, bookings, orders) is joined in from the marts
+  **one way**: the customer build reads the marts, and the marts never read
+  the customer data. Joins use ids the marts already have (booking id, order
+  id, the keyed camper and household hashes), so the marts gain no new
+  columns.
+- Alternative, if more people get Owner/Editor on `calleva-dashboard` later:
+  a separate Google Cloud project for these datasets. Project-level roles
+  can read every dataset, so today the boundary rests on that project having
+  only one or two owners.
+
+### 3.2 Who can read it
+
+| Who | Access |
+|---|---|
+| `customers-ingest` (new account) | Writes `raw_contacts`; reads only its own secrets (+ the FareHarbor keys) |
+| `customers-build` (new account) | Reads `raw_contacts`, `marts`, `customers_admin`; writes `customers` |
+| `customers-api` (new account, a new Cloud Run service) | Reads `customers`; writes the access log |
+| `customers-sync` (new account) | Reads `customers`; reads the Emma secrets; writes the sync log |
+| Dashboard accounts (`dashboard-api`, `-connectors`, `-transform`, `-digest`) | **None** |
+| Staff | Only through the app, and only people on a separate list (`config/customerAccess`: viewers, sensitive (notes and financial aid), admins). Unlike the dashboard, not everyone signed in. Admins: removals, merge rules, match preview, sync settings |
+| Direct BigQuery access | Project owners only, for repairs. BigQuery's data-access audit logs (on by default) record it |
+
+Every lookup and audience search writes an **access log** row: who, when,
+which person or household they opened, or the audience's filters and
+count. Never the contact details themselves. Admins can see it.
+
+### 3.3 What's stored
+
+Per **source record** (`raw_contacts`): source, source id, first and last
+name, emails, phones, postal address (line 1, **unit**, city, state, ZIP),
+the source's own marketing-consent flag, and the ids that link it to
+activity (Campminder household ID, booking id, order id, customer id).
+
+Per **person** (`customers`): person id; type (parent/guardian, camper,
+customer, organization contact); best name; all emails and phones
+(normalized); standardized address; the source records behind them and the
+rule that matched each one.
+
+- **Campers (minors):** first and last name (needed to tell siblings apart
+  and to match), **age on June 1 of next summer and birth year** worked out
+  on import, and their camp history from the marts. Not stored: birth date,
+  school, gender, grade, photos.
+
+Per **household**: household id, members and their roles (a camper can belong
+to two households), address, and summaries worked out from the marts: first
+and latest season, programs per season, store spend and order count,
+FareHarbor bookings by business line, status (wish 3), distance to Poolesville
+(from the map coordinates already in the marts).
+
+**Email status:** a copy of the email tool's status for each address
+(subscribed / unsubscribed / bounced / not in the tool), refreshed every
+sync. The email tool is the only place it's changed.
+
+**Tags:** a list that admins manage (VIP, Staff family, Board, Alumni parent,
+School contact, Met in person, Do not email…), so tags stay consistent and
+filterable.
+
+**Notes:** free-text notes typed by staff on a person or household, with who
+wrote them and when (edits keep the previous text for 30 days, then it's
+gone). Notes in the source systems are **not** imported unless that's decided
+per source. Notes are the one thing that can't be rebuilt from a source, so
+they're kept in their own table (`customers_admin.notes`) with BigQuery's
+7-day time travel as the undo.
+
+**Financial aid:** per household and season, from Campminder's Financial
+report: whether aid was given and the amount (the aid/discount lines already
+imported; which financial categories or line items count as aid is chosen
+later on Settings). Not the application, documents or reasons.
+
+**Campaigns:** each mailing (from the email tool, or a campaign entered by
+hand for other channels): who it was sent to, frozen on the send date, and per
+person: sent, opened, clicked, bounced, unsubscribed. Registrations and orders
+after the send are matched back from the marts.
+
+### 3.4 What's never stored, and safeguards for the sensitive parts
+
+Never stored:
+
+- Card details of any kind (numbers, last 4, brand, expiry), bank or check
+  numbers, payment and refund descriptions.
+- Medical, allergy, dietary, health, disability or medication information,
+  including waiver answers about them.
+- Full birth dates, Social Security numbers.
+- Source free-text (FareHarbor custom-field answers, HubSpot notes and
+  emails, Campminder text answers) unless decided per source.
+- Campminder balances owed per family.
+- Downloaded contact files: the app has no CSV or "copy emails" for
+  contact lists (wish 7). Audiences go to the email tool through the sync.
+
+Safeguards:
+
+- **Two access levels.** *Viewers* see contact details, activity, tags and
+  campaigns. **Notes and financial aid** need the *sensitive* level, given
+  per person on the access list. Admins have it.
+- The notes box says what not to write (medical, custody, card details) and
+  the self-check counts notes that look like a card number or SSN (count only).
+- Opening notes or financial aid is written to the access log.
+- Financial aid is never an audience filter for the email sync, and never
+  sent to the email tool.
+
+### 3.5 How long it's kept
+
+- Rebuilt from the sources every run. **Someone deleted in every source
+  disappears at the next rebuild.**
+- **People inactive for 5 years** are left out even if a source still has
+  them, and their notes and campaign history are deleted. Inactive means
+  **all** of these for 5 years: no enrollment, booking, order or waiver; no
+  email sent to them; not added to a list or audience. Someone still
+  receiving emails stays.
+- Campaign history per person: 5 years from the send date.
+- `raw_contacts`: the latest copy only, with 2 days of time travel (BigQuery
+  then keeps a further 7 days of fail-safe that can't be turned off).
+- Access log and sync log: 1 year.
+- No extra backups: everything can be rebuilt from the sources.
+
+### 3.6 Removing a person
+
+An admin opens the person and chooses **Remove**. This:
+
+1. adds their emails, phones and source ids to `customers_admin.removals`
+   **as keyed hashes** (the same key as the warehouse), with who, when and
+   why, so the removal list itself holds no contact details;
+2. deletes their notes and campaign history, and makes ingestion drop
+   matching records before they're written, and the build leave them out. They're gone from `customers` immediately and from
+   `raw_contacts` at the next sync (then 2 + 7 days of BigQuery retention);
+3. adds them to the email tool's suppression list (Phase 5), if asked;
+4. shows a checklist of the source systems where the person still is
+   (Campminder, Square…), because the database is read-only and can't delete
+   them there.
+
+An "undo" removes the hashes, and the person comes back at the next sync.
+
+### 3.7 Other safeguards
+
+- Logs: the new services log only counts and ids, never rows. A test fails
+  if a known test email, phone or name shows up in log output.
+- Address standardization is done **locally** (USPS abbreviations and unit
+  rules). Sending more addresses to the Census geocoder would share them with
+  a third party, so it's not done without a separate OK.
+- One-off contact exports (spreadsheets, files shared in Slack, copies in
+  other tools) are replaced by this database and should be deleted once it
+  is live.
+
+## 4. Matching
+
+Each source record → **person** → **household**.
+
+**Normalizing:** emails lowercased and trimmed (+tags removed; dots ignored
+only for gmail.com). Phones in E.164 (US default); extensions dropped.
+Addresses: USPS street abbreviations, directions, unit designators
+(Apt / Unit / # / Ste) pulled into a separate unit field, ZIP5.
+
+**Person rules, in order:**
+
+1. Same email → same person.
+2. Same phone **and** compatible first names (same, initial, or a common
+   nickname) → same person. A shared family phone without matching first
+   names links the household (below) but not the person.
+3. Same standardized address **and unit** + same last name + compatible
+   first name → same person.
+
+**Household rules:** the Campminder Household ID first (a camper with two
+households belongs to both); then the same standardized address **and the
+same unit** + the same last name; then a shared phone.
+
+**Guards:** addresses, phones and emails shared by more than a few
+unrelated households (schools, Calleva's own address and staff emails,
+`info@`-style addresses) are left out of matching; groups that grow larger
+than a set size are flagged instead of merged. "Always merge" / "never merge"
+rules (by source record) are added only if the preview shows they're needed.
+
+**Preview first:** matching runs in preview mode until an admin turns it
+on. The preview shows people and households per source, overlaps between
+sources (for example camp families who also go to Haunted Forest), how many
+matches each rule made, the largest groups, and a sample of matches on each
+rule to check.
+
+## 5. Email sync (Emma today)
+
+- **The email tool holds subscription status.** The sync reads every member
+  and their status at the start of each run, including opted-out, bounced and
+  deleted members.
+- It **adds** people to a chosen group / audience and **updates** name
+  fields. It **never** changes a member's status, never deletes, and
+  **never adds an address that is opted out, bounced or deleted in the tool**,
+  on the removal list, tagged Do not email, or unsubscribed in its source
+  (Shopify consent, Square `email_unsubscribed`).
+- **Who may be added:** every customer and family with an email, from any
+  source, unless unsubscribed anywhere (decided; every email carries an
+  unsubscribe link). Organization contacts (school staff) only when an
+  audience includes them on purpose.
+- **Dry run first:** each audience shows "would add N, update M, skip K
+  (unsubscribed / suppressed)" before anything is sent. The first live runs
+  have a per-run ceiling on how many it adds.
+- After each run, the sync reads the tool again and checks that no opted-out
+  address changed status. If one did, it stops and alerts admins.
+- Built behind an email-tool interface (list members, list opt-outs, add to
+  group, update fields), so a different tool means a new adapter, not a new
+  design.
+
+## 6. Flexible statuses, filters and audiences
+
+Nothing like the prototype's fixed lists is built in.
+
+- **Field catalog.** Every filterable fact is a field defined once in code
+  (like the report builder's vetted fields): household and person fields
+  (state, ZIP, distance, number of children, children's ages, tags, email
+  status), and activity fields from the marts with a season or date
+  parameter (enrolled in session group / program, sessions, FareHarbor
+  booking in business line / item, store order with product type or
+  category, spend, waiver signed, campaign sent / opened / clicked). Adding a
+  source or a mart field adds filters; the UI is generated from the catalog.
+- **Filters** combine with AND / OR / NOT and relative seasons ("last
+  season", "this season", "any season before"), so "camped last season, not
+  this season" is a filter, not a status.
+- **Statuses** are named rules admins write on Settings from the same
+  filters, in order (first match wins), per business line or overall. His
+  nine statuses become starter rules that can be edited or deleted.
+- **Audiences** are saved filters, private or shared, with live counts.
+- New fields are additions to the catalog, so filters, statuses and audiences
+  grow without changing the screens.
+
+**Look:** the dashboard's existing plain style: dense tables, system font,
+no hero tiles, gradients, emoji or coloured badges everywhere. The household
+page is a plain page of sections (contacts, people, activity by season, notes,
+campaigns), not a card grid.
+
+## 7. Speed
+
+The data is small (tens of thousands of people), so BigQuery scans are
+small. `customers.people` clustered by normalized email and last name,
+with a BigQuery search index on names, emails and phones. Single lookups
+should take ~1 s, audience counts 1–3 s. The new API is its own Cloud Run
+service, so a cold start adds a few seconds to the first request (the same
+trade-off as item 19). The self-check measures and reports both times, but
+doesn't fail the deploy on them.
+
+## 8. Testing and self-check
+
+- Tests run against an in-memory demo with made-up people (no real data in
+  the repository), including cases for every matching rule and guard, the
+  never-re-add rule, removals, and the logging check.
+- New deploy self-check probes for every new BigQuery query: match preview
+  totals add up to the source record counts; every person is in exactly one
+  cluster per rule; household summaries match the marts' totals; a lookup and
+  an audience count run with typed parameters; the removal filter leaves out
+  a seeded test hash; the sync dry run's totals add up. Probes report counts,
+  never contact details.
+
+## 9. Phases
+
+**Phase 1 — foundations, Campminder + FareHarbor contacts, match preview.**
+New datasets, accounts and per-secret access (including the
+`dashboard-connectors` fix); ingestion of the new Campminder contacts sheet
+and FareHarbor booking contacts; normalizing; matching; the **match preview
+page** for admins; removals (admin-only); self-check probes. Useful on its
+own: the first real count of how many families Calleva has and how much camp,
+River School and Haunted Forest overlap, with matches to check. No lookup for
+staff yet. *Needs from Calleva:* the new Campminder report and sheet.
+Meanwhile, start the Shopify and HubSpot access requests for Phase 3.
+
+**Phase 2 — turn matching on, lookup.** After the preview is approved:
+search and household / person pages for people on the access list (viewer and
+sensitive levels), tags, notes, financial aid, access log, and "always/never
+merge" rules if the preview showed the need.
+
+**Phase 3 — HubSpot (contacts and waivers), Shopify, Square.** One source per
+pull request, each with its own preview before it joins. Waivers first if
+they're the bigger list.
+
+**Phase 4 — field catalog, filters, statuses, audiences** (section 6), with
+saved audiences and counts, without downloads.
+
+**Phase 5 — email sync and campaigns.** 5a: read status, mailings and
+per-person sends, opens and clicks from Emma. 5b: dry runs. 5c: live adds to
+Emma groups, with the ceiling. 5d: campaigns entered by hand for other
+channels, and registrations matched back.
+
+**Phase 6 — later, each needs its own OK:** suggested next actions (rules),
+Gazebo/Hubstop.
+
+## 10. Repository and website
+
+**This repository**, as separate pieces: `services/customers` (ingest, build
+and sync jobs) and a separate `customers-api` Cloud Run service with its own
+account. **Same website**: a Customers tab on data.calleva.org, shown only to
+people on the customer access list; the site sends `/customers-api` to the new
+service, which checks the list itself (hiding the tab is convenience, not the
+protection). This reuses the connector framework, privacy
+helpers, CI, demo warehouse and deploy self-check, and keeps one place to
+maintain. The boundary that matters is **who can read the data** (separate
+datasets and accounts), not where the code is. Revisit when the intranet
+(item 16) gives each app its own Firebase project: the Customers screens
+could move to `customers.tools.calleva.org` then.
+
+## 11. Build plan by session and pull request
+
+Each **session** is one Claude Code session, sized to fit its work; each
+starts by reading this file, `PLAN.md` and `SETUP.md`. Each **PR** is merged
+only on your "merge" with CI green, deploys, and passes the deploy
+self-check, including new probes for every new BigQuery query. ⏸ marks a
+point where work stops for you.
+
+Matching runs in TypeScript in the build job (in memory: tens of thousands of
+records), so the rules are tested with the demo data rather than only by the
+self-check. BigQuery stores the results and serves lookups and audiences.
+
+### Session 1 — foundations (Phase 1)
+
+**PR 1 · Infrastructure.** `infra/setup.sh`: datasets `raw_contacts`,
+`customers`, `customers_admin` (2-day time travel on `raw_contacts`); service
+accounts `customers-ingest`, `customers-build`, `customers-api`,
+`customers-sync` with the grants in 3.2; `dashboard-connectors` changed from
+project-wide secret access to the secrets it uses; empty secrets for the new
+sources. No app code.
+- *You, after merge:* run `bash infra/setup.sh` in Cloud Shell (the deployer
+  account can't create datasets or accounts), then check Data status shows
+  every source syncing.
+
+**PR 2 · Customers service skeleton.** `services/customers` with the
+normalizing library (emails, phones, addresses with units, names and
+nicknames), the removal filter, the log-leak test, made-up demo people, and
+the `customers-job` Cloud Run job in `deploy.sh` (not scheduled yet).
+
+### Session 2 — contact ingestion (Phase 1)
+
+**PR 3 · Campminder contacts.** Reads the new contacts sheet into
+`raw_contacts.campminder` (latest copy only); birth date turned into age and
+birth year on import.
+- *You, before merge:* the new Campminder report and sheet (columns in
+  section 2), shared with `customers-ingest` as Viewer; I add its id to
+  `infra/config.sh`.
+
+**PR 4 · FareHarbor contacts.** Booking contact blocks into
+`raw_contacts.fareharbor`, keyed by booking id.
+- *You:* two `gcloud secrets add-iam-policy-binding` commands per company
+  (given in the PR) so `customers-ingest` can read the FareHarbor keys.
+
+### Session 3 — matching and preview (Phase 1)
+
+**PR 5 · Matching build.** Source records → people → households with the
+rules and guards in section 4; writes `customers.source_records`, `people`,
+`households`, `household_members`, `match_links` (which rule linked what) and
+preview statistics. Scheduled after each ingestion run.
+
+**PR 6 · Customers API and match preview.** The `customers-api` service,
+the `/customers-api` route on data.calleva.org, the access list
+(`config/customerAccess`) and an admin-only **Match preview** page.
+- ⏸ *You:* review the preview. If it shows the need, Session 4 adds
+  always/never merge rules first. Then "turn it on".
+
+### Session 4 — lookup (Phase 2)
+
+**PR 7 · Search and people / household pages** for viewers: search by
+name, email, phone, address or ZIP; household page with contacts, people,
+activity by season from the marts; access log.
+
+**PR 8 · Notes, tags, financial aid, removal.** Sensitive access level;
+notes (with 30-day previous versions); admin-managed tag list; financial aid
+with its Settings list; Remove (and undo) for admins.
+
+**PR 9 · Always/never merge rules** (only if the preview showed the need).
+
+### Session 5 — HubSpot (Phase 3)
+
+**PR 10 · HubSpot contacts and waivers.** Deal contacts as organization
+contacts; waiver contacts by their properties; parent association labels as
+household links; companies and programs. Settings: which properties mark a
+waiver contact, which are kept, which labels mean parent. Own preview
+before it joins.
+- *You:* a second HubSpot service key with the scopes in section 2, stored
+  with the `gcloud` command in the PR.
+
+### Session 6 — Shopify and Square (Phase 3)
+
+**PR 11 · Shopify customers.** *You:* the second Dev Dashboard app, its
+protected-customer-data declaration, and its secrets.
+
+**PR 12 · Square customers.** *You:* the new Square application and its
+token.
+
+### Session 7 — filters, statuses, audiences (Phase 4)
+
+**PR 13 · Field catalog and filter builder** (AND / OR / NOT, relative
+seasons) with live counts.
+
+**PR 14 · Statuses** as ordered rules on Settings, with the prototype's
+nine as editable starters.
+
+**PR 15 · Saved audiences**, private or shared.
+
+### Session 8 — email tool and campaigns (Phase 5)
+
+**PR 16 · Email-tool interface and Emma (read only).** Members and status,
+mailings, per-person sends, opens, clicks, bounces and unsubscribes; email
+status on people pages and as filters.
+- *You:* the three Emma secrets.
+
+**PR 17 · Campaigns.** Mailings from Emma plus campaigns entered by hand
+for other channels; audience frozen on the send date; registrations and
+orders matched back.
+
+### Session 9 — email sync (Phase 5)
+
+**PR 18 · Sync dry run.** Per audience: would add / update / skip, with
+reasons; the never-re-add checks.
+- ⏸ *You:* check a dry run.
+
+**PR 19 · Live sync** to Emma groups with the per-run ceiling and the
+after-run check that alerts admins.
+
+### Later (each needs its own OK)
+
+Suggested next actions (rules), Gazebo/Hubstop.
+
