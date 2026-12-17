@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import { BUSINESS_LINE_INFO, SOURCE_INFO, SOURCES } from "@dash/shared";
 import { useMe } from "../lib/api";
+import { useCustomersMe } from "../lib/customers";
 import { useAuth } from "../lib/auth";
 import { useTabs } from "../lib/tabs";
 import { CustomizeTabs } from "./CustomizeTabs";
@@ -48,6 +49,8 @@ function AdvancedMenu() {
 export function Layout() {
   const { user, signOut } = useAuth();
   const me = useMe();
+  // Shown only to people on the customer access list (customers-api checks it again on every request).
+  const customers = useCustomersMe();
   const tabs = useTabs();
   const { search } = useLocation();
   const [customizing, setCustomizing] = useState(false);
@@ -66,6 +69,7 @@ export function Layout() {
             </NavLink>
           ))}
           <NavLink to="/reports">Reports</NavLink>
+          {customers.data?.level && <NavLink to="/customers">Customers</NavLink>}
           <button type="button" className="nav-button" onClick={() => setCustomizing(true)} title="Choose and order your tabs">
             ⚙ Tabs
           </button>

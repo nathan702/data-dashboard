@@ -402,3 +402,15 @@ tbody tr:hover { background: var(--wash); }
 .notif-percent { width: 5em; text-align: right; }
 .notif-lines { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 16px; }
 .notif-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+
+/* Customers (customer database): plain tables, no sorting or CSV export. */
+.th-static { display: block; padding: 8px 16px; }
+td.wrap { white-space: normal; }
+.facts th { width: 200px; padding: 8px 16px; vertical-align: top; font-size: 13px; }
+.segmented a { font-size: 13px; color: var(--text-secondary); padding: 5px 10px; border-radius: 6px; text-decoration: none; }
+.segmented a:hover { background: var(--wash); color: var(--text-primary); }
+.segmented a.active { background: var(--surface-raised); color: var(--text-primary); box-shadow: 0 0 0 1px var(--border); font-weight: 500; }
+textarea {
+  font: inherit; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--text-primary);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; max-width: 480px; resize: vertical;
+}

@@ -1,7 +1,8 @@
 # Customer database + email sync (roadmap item 15): plan
 
 Status: **privacy design signed off (with the changes below); build plan
-awaiting OK. No code yet.**
+agreed. Phase 1 built through PR 6 (match preview); next, your review of the
+preview (PR 6's ⏸).**
 
 Decisions so far:
 - Per-person campaign history, free-text notes and financial aid status
@@ -446,10 +447,54 @@ and `match_stats` (counts only, kept per build), and appends id changes to
   `customers.person_id_changes` (the build account can't write
   `customers_admin`), so notes and tags can follow in PR 8.
 
-**PR 6 · Customers API and match preview.** The `customers-api` service,
-the `/customers-api` route on data.calleva.org, the access list
-(`config/customerAccess`) and an admin-only **Match preview** page.
-- ⏸ *You:* review the preview. If it shows the need, Session 4 adds
+**PR 6 · Customers API and match preview** (built). The `customers-api`
+Cloud Run service (the `services/customers` image, entry point
+`dist/server.js`, as the `customers-api` account), the `/customers-api/**`
+route on data.calleva.org (a Firebase Hosting rewrite), the access list
+(`config/customerAccess`) and a **Customers** tab with the admin-only
+**Match preview** and **Access** pages. Decisions made while building:
+- *Access:* sign-in is checked as on the dashboard (Google, allowed
+  domains), then the account must be on `config/customerAccess`
+  (`viewers`, `sensitive`, `admins`; the highest list an email is on
+  counts). An empty list means nobody. `GET /customers-api/me` answers any
+  signed-in staff account with its level (none when on no list), so the tab
+  shows only for people on the list; every other route checks the level
+  itself. Admins edit the list on the Access page: only allowed-domain
+  emails, at least one admin, and an admin can't remove themselves. Changes
+  reach every instance within 30 seconds. For now viewers and sensitive
+  people see a note that lookup isn't built yet (PR 7).
+- *Admins see* full names, emails and phones in the preview (decided). The
+  pages have no CSV export or copy buttons.
+- *Endpoints (admin only):* `/preview/summary` (the latest `match_stats`
+  and build time), `/preview/list?view=largest_people|largest_households|overlap|kept_apart|guarded|id_changes&page=N`
+  (50 a page; kept apart can be filtered by reason and is a stable shuffle,
+  so a page mixes rules), `/preview/person/:id` and
+  `/preview/household/:id` (source records side by side, links made and
+  refused, id changes), `GET`/`PUT /access`.
+- *Access log:* `customers_admin.access_log` (`opened_at`, who, view or `person` /
+  `household` / `summary` / `access_list` / `access_update`, the id opened,
+  rows returned; never contact details), daily partitions that expire after
+  366 days. The row is written before the data is sent; if it can't be
+  written, nothing is sent. The API also creates the empty
+  `customers_admin.removals` (`hash`, `kind`, `removal_id`, `removed_by`,
+  `removed_at`) that ingestion and the build already read.
+- *Matching fix:* kept-apart links carry their real reason
+  (`different_first_names`, `different_last_names`, `missing_name`,
+  `too_many_last_names`), counted in `match_stats` as `blocked_reasons`.
+  The build also writes the identifiers it left out as shared to
+  `customers.match_guards` (kind, value, last names, records) for the
+  "Left out of matching" list. `BUILD_VERSION` 2, so the next build reruns.
+- *Deploy:* each deploy runs a matching build right after its self-check
+  (skipped when nothing changed), then the API's self-check as the
+  `customers-api` account (the `customers-api-check` job): every preview
+  query against the real tables, the admin tables, the ingest's removals
+  query (`hash` is a reserved word in BigQuery, so it's quoted), an access-log row
+  written and read on `customers_admin._selfcheck_access_log` (then
+  dropped), and the access list readable; then an unsigned request to
+  `/customers-api/me` through the website must get 401. Line:
+  "customer database: API queries run, unsigned requests refused".
+- ⏸ *You:* add yourself as the first admin (SETUP.md → Customer database),
+  then review the preview. If it shows the need, Session 4 adds
   always/never merge rules first. Then "turn it on".
 
 ### Session 4 — lookup (Phase 2)

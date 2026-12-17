@@ -10,7 +10,7 @@
 export type LogValue = number | boolean | null;
 /** Labels allowed as strings: lowercase identifiers only (source names, steps, rule names). */
 const LABEL = /^[a-z][a-z0-9_.:-]{0,40}$/;
-const LABEL_FIELDS = new Set(["source", "step", "rule", "status", "job", "table", "column"]);
+const LABEL_FIELDS = new Set(["source", "step", "rule", "status", "job", "table", "column", "route"]);
 
 export interface LogFields {
   [field: string]: LogValue | string | undefined;

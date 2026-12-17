@@ -4,6 +4,7 @@ import { Layout } from "./components/Layout";
 import { ApiError, useMe } from "./lib/api";
 import { useAuth } from "./lib/auth";
 import { BusinessLinePage } from "./pages/BusinessLinePage";
+import { AccessPage, CustomersGate, CustomersHome, HouseholdPage, PersonPage, PreviewListPage } from "./pages/Customers";
 import { Overview } from "./pages/Overview";
 import { PlatformPage } from "./pages/PlatformPage";
 import { ReportBuilder } from "./pages/ReportBuilder";
@@ -43,6 +44,11 @@ function Gate() {
         <Route path="reports/:id" element={<ReportBuilder />} />
         <Route path="advanced/settings/:tab?" element={<SettingsPage />} />
         <Route path="me/notifications" element={<MyNotifications />} />
+        <Route path="customers" element={<CustomersGate><CustomersHome /></CustomersGate>} />
+        <Route path="customers/preview/:view" element={<CustomersGate><PreviewListPage /></CustomersGate>} />
+        <Route path="customers/person/:id" element={<CustomersGate><PersonPage /></CustomersGate>} />
+        <Route path="customers/household/:id" element={<CustomersGate><HouseholdPage /></CustomersGate>} />
+        <Route path="customers/access" element={<CustomersGate><AccessPage /></CustomersGate>} />
         <Route path="advanced/status" element={<AdminOnly><Status /></AdminOnly>} />
         <Route path="advanced/platform/:source" element={<AdminOnly><PlatformPage /></AdminOnly>} />
         <Route path="*" element={<Navigate to="/" replace />} />

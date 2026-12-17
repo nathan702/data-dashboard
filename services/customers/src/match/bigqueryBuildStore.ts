@@ -10,7 +10,7 @@ import type { BuildStore } from "./store.js";
 
 const SOURCES: ContactSource[] = ["campminder", "fareharbor", "hubspot", "shopify", "square"];
 /** Bump when the matching rules change, so the next run rebuilds even if no source did. */
-export const BUILD_VERSION = "1";
+export const BUILD_VERSION = "2";
 
 const S = (name: string, type = "STRING", mode?: "REQUIRED" | "REPEATED"): TableField => ({ name, type, ...(mode ? { mode } : {}) });
 const ADDRESS = [S("address_line1"), S("address_line2"), S("city"), S("state"), S("zip")];
@@ -21,11 +21,12 @@ export const SCHEMAS: Record<string, TableField[]> = {
   household_members: [S("household_id", "STRING", "REQUIRED"), S("person_id", "STRING", "REQUIRED"), S("role"), S("built_at", "TIMESTAMP")],
   match_links: [S("a_record"), S("b_record"), S("rule"), S("blocked", "BOOL"), S("reason"), S("built_at", "TIMESTAMP")],
   match_stats: [S("built_at", "TIMESTAMP"), S("metric"), S("dimension"), S("value", "INT64")],
+  match_guards: [S("kind"), S("value"), S("last_names", "INT64"), S("records", "INT64"), S("built_at", "TIMESTAMP")],
   person_id_changes: [S("changed_at", "TIMESTAMP"), S("kind"), S("old_id"), S("new_id"), S("reason")],
   build_state: [S("key", "STRING", "REQUIRED"), S("value"), S("updated_at", "TIMESTAMP")],
 };
 /** Tables replaced by each build; the rest are appended to. */
-const REPLACED = new Set(["source_records", "people", "households", "household_members", "match_links", "build_state"]);
+const REPLACED = new Set(["source_records", "people", "households", "household_members", "match_links", "match_guards", "build_state"]);
 
 const addr = (a: { line1: string | null; line2: string | null; city: string | null; state: string | null; zip: string | null } | null) => ({
   address_line1: a?.line1 ?? null, address_line2: a?.line2 ?? null, city: a?.city ?? null, state: a?.state ?? null, zip: a?.zip ?? null,
@@ -154,6 +155,7 @@ export class BigQueryBuildStore implements BuildStore {
     })));
     await this.load("household_members", res.members.map((m) => ({ household_id: m.householdId, person_id: m.personId, role: m.role, built_at: builtAt })));
     await this.load("match_links", res.links.map((l) => ({ a_record: l.a, b_record: l.b, rule: l.rule, blocked: l.blocked, reason: l.reason, built_at: builtAt })));
+    await this.load("match_guards", res.guards.map((g) => ({ kind: g.kind, value: g.value, last_names: g.lastNames, records: g.records, built_at: builtAt })));
     await this.load("match_stats", res.stats.map((s) => ({ built_at: builtAt, metric: s.metric, dimension: s.dimension, value: s.value })));
     if (res.idChanges.length) await this.load("person_id_changes", res.idChanges.map((c) => ({ changed_at: builtAt, kind: c.kind, old_id: c.oldId, new_id: c.newId, reason: c.reason })));
   }

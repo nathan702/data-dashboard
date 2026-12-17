@@ -138,9 +138,39 @@ if gcloud iam service-accounts describe "$CUST_BUILD_SA" >/dev/null 2>&1; then
     --schedule="25 * * * *" --time-zone="America/New_York" \
     --uri="$BUILD_URI" --http-method=POST --oauth-service-account-email="$SCHED_SA"
   gcloud run jobs execute customers-build --region="$REGION" --args=services/customers/dist/job.js,build-selfcheck --wait >/dev/null 2>&1 || BUILD_OK=0
+  # A build now (skipped when no source, setting or rule changed), so the
+  # API's self-check below reads tables written by this version.
+  if [ "$BUILD_OK" = 1 ]; then
+    gcloud run jobs execute customers-build --region="$REGION" --wait >/dev/null 2>&1 || BUILD_OK=run_failed
+  fi
 else
   echo "   skipped: run infra/setup.sh first (no customers-build account yet)"
   BUILD_OK=skipped
+fi
+
+echo "==> Customer database: API (Cloud Run service customers-api; docs/CUSTOMER_DATABASE.md)"
+# Runs as customers-api: reads the customers dataset, writes customers_admin
+# (access log), reads Firestore config/customerAccess. Firebase Hosting's
+# /customers-api rewrite calls Cloud Run without credentials, so the service
+# allows unauthenticated invocation; it checks the sign-in and the customer
+# access list on every request. Each deploy runs its self-check as the same
+# account (customers-api-check job): every query the API runs, against the
+# real tables, and an access-log row written and read on a scratch table.
+CUST_API_SA="customers-api@$PROJECT_ID.iam.gserviceaccount.com"
+CUST_API_OK=1
+if gcloud iam service-accounts describe "$CUST_API_SA" >/dev/null 2>&1; then
+  CUST_API_ENV="GCP_PROJECT_ID=$PROJECT_ID,BQ_LOCATION=$BQ_LOCATION,ALLOWED_DOMAINS=$WORKSPACE_DOMAIN"
+  gcloud run deploy customers-api --image="$REPO/customers:$TAG" --region="$REGION" \
+    --service-account="$CUST_API_SA" --allow-unauthenticated \
+    --min-instances=0 --max-instances=2 --memory=512Mi \
+    --command=node --args=services/customers/dist/server.js --set-env-vars="$CUST_API_ENV"
+  gcloud run jobs deploy customers-api-check --image="$REPO/customers:$TAG" --region="$REGION" \
+    --service-account="$CUST_API_SA" --task-timeout=600 --max-retries=0 --memory=512Mi \
+    --command=node --args=services/customers/dist/job.js,api-selfcheck --set-env-vars="$CUST_API_ENV"
+  gcloud run jobs execute customers-api-check --region="$REGION" --wait >/dev/null 2>&1 || CUST_API_OK=0
+else
+  echo "   skipped: run infra/setup.sh first (no customers-api account yet)"
+  CUST_API_OK=skipped
 fi
 
 echo "==> Web app"
@@ -167,6 +197,22 @@ if [ "$BUILD_OK" = 1 ]; then
 elif [ "$BUILD_OK" = 0 ]; then
   echo "   FAIL  customer database: matching build — Logs: Cloud Run → Jobs → customers-build → the build-selfcheck execution"
   FAILED=1
+elif [ "$BUILD_OK" = run_failed ]; then
+  echo "   FAIL  customer database: the matching build run after the self-check — Logs: Cloud Run → Jobs → customers-build → the latest execution"
+  FAILED=1
+fi
+if [ "$CUST_API_OK" != skipped ]; then
+  # Through the website, as a browser would call it, with no sign-in: must be refused (401).
+  UNSIGNED=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "https://$PROJECT_ID.web.app/customers-api/me" 2>/dev/null || echo 000)
+  if [ "$CUST_API_OK" = 1 ] && [ "$UNSIGNED" = 401 ]; then
+    echo "   ok    customer database: API queries run, unsigned requests refused"
+  elif [ "$CUST_API_OK" != 1 ]; then
+    echo "   FAIL  customer database: API queries — Logs: Cloud Run → Jobs → customers-api-check → the latest execution"
+    FAILED=1
+  else
+    echo "   FAIL  customer database: an unsigned request to /customers-api/me got HTTP $UNSIGNED, not 401"
+    FAILED=1
+  fi
 fi
 CHECK=$(curl -sS --max-time 180 "$API_URL/healthz/deep" || echo '{"ok":false,"checks":[{"name":"reach API","ok":false}]}')
 echo "$CHECK" | jq -r '.checks[] | "   \(if .ok then "ok  " else "FAIL" end)  \(.name)\(if .detail then " — \(.detail)" else "" end)"'

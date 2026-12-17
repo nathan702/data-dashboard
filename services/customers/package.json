@@ -3,16 +3,26 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Customer database: contact ingestion, matching and email sync (docs/CUSTOMER_DATABASE.md)",
+  "description": "Customer database: contact ingestion, matching, the customers-api service and email sync (docs/CUSTOMER_DATABASE.md)",
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "start": "node dist/job.js"
+    "start": "node dist/job.js",
+    "dev": "DEMO_DATA=1 AUTH_DISABLED=1 tsx watch src/server.ts"
   },
   "main": "dist/job.js",
   "dependencies": {
+    "@dash/shared": "*",
     "@google-cloud/bigquery": "^9.1.0",
+    "express": "^5.2.1",
+    "firebase-admin": "^14.4.0",
     "google-auth-library": "^10.0.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/supertest": "^6.0.3",
+    "supertest": "^7.1.0",
+    "tsx": "^4.23.15"
   }
 }

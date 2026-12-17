@@ -21,3 +21,4 @@ export * from "./targets.js";
 export * from "./returning.js";
 export * from "./referral.js";
 export * from "./notifications.js";
+export * from "./customers.js";

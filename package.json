@@ -15,7 +15,7 @@
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "dev:demo": "npm run build -w packages/shared && concurrently -n api,web \"DEMO_DATA=1 AUTH_DISABLED=1 npm run dev -w services/api\" \"VITE_AUTH_DISABLED=1 npm run dev -w apps/web\"",
+    "dev:demo": "npm run build -w packages/shared && concurrently -n api,customers,web \"DEMO_DATA=1 AUTH_DISABLED=1 npm run dev -w services/api\" \"npm run dev -w services/customers\" \"VITE_AUTH_DISABLED=1 npm run dev -w apps/web\"",
     "dev:web": "npm run dev -w apps/web",
     "dev:api": "npm run dev -w services/api",
     "dev:connectors": "npm run dev -w services/connectors"

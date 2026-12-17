@@ -185,8 +185,9 @@ export class BigQueryContactStore implements ContactStore {
   async removalHashes() {
     const [exists] = await this.bq.dataset(this.adminDataset).table("removals").exists();
     if (!exists) return [];
-    const rows = await this.query(`SELECT DISTINCT hash FROM \`${this.adminDataset}.removals\` WHERE hash IS NOT NULL`);
-    return rows.map((r) => String(r.hash));
+    // HASH is a reserved word in BigQuery, so the column is quoted.
+    const rows = await this.query(`SELECT DISTINCT \`hash\` AS h FROM \`${this.adminDataset}.removals\` WHERE \`hash\` IS NOT NULL`);
+    return rows.map((r) => String(r.h));
   }
 }
 

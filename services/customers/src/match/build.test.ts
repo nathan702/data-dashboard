@@ -106,6 +106,34 @@ describe("people", () => {
   });
 });
 
+describe("kept-apart links say why", () => {
+  it("different first names, different last names, a missing name", () => {
+    const at = { line1: "8 Ford Rd", line2: null, city: null, state: null, zip: "20837" };
+    const r = buildMatches(
+      [
+        rec({ sourceId: "f1", firstName: "Dana", lastName: "Fox", emails: ["fox@example.com"] }),
+        rec({ sourceId: "f2", firstName: "Robin", lastName: "Fox", emails: ["fox@example.com"] }),
+        rec({ sourceId: "a1", firstName: "Kim", lastName: "Hale", address: at }),
+        rec({ sourceId: "a2", firstName: "Kim", lastName: "Ortiz", address: at }),
+        rec({ sourceId: "p1", firstName: "Lou", lastName: "Gray", phones: ["202-555-0170"] }),
+        rec({ sourceId: "p2", phones: ["202-555-0170"] }),
+      ],
+      new Map(),
+    );
+    const reason = (x: string, y: string) => r.links.find((l) => l.blocked && [l.a, l.b].sort().join() === [`fareharbor:${x}`, `fareharbor:${y}`].sort().join())?.reason;
+    expect(reason("f1", "f2")).toBe("different_first_names");
+    expect(reason("a1", "a2")).toBe("different_last_names");
+    expect(reason("p1", "p2")).toBe("missing_name");
+    expect(stat(r, "blocked_reasons", "different_last_names")).toBe(1);
+    expect(stat(r, "blocked_reasons", "missing_name")).toBe(1);
+  });
+
+  it("list identifiers left out as shared", () => {
+    const r = buildMatches(["Ames", "Bell", "Cruz", "Diaz"].map((n, i) => rec({ sourceId: `s${i}`, firstName: "Jo", lastName: n, phones: ["202-555-0177"] })), new Map());
+    expect(r.guards).toEqual([{ kind: "phone", value: "+12025550177", lastNames: 4, records: 4 }]);
+  });
+});
+
 describe("households", () => {
   const res = buildMatches(DEMO_CONTACTS, new Map());
 
