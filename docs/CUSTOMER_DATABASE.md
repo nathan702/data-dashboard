@@ -418,10 +418,33 @@ once the API creates that table.
 
 ### Session 3 — matching and preview (Phase 1)
 
-**PR 5 · Matching build.** Source records → people → households with the
-rules and guards in section 4; writes `customers.source_records`, `people`,
-`households`, `household_members`, `match_links` (which rule linked what) and
-preview statistics. Scheduled after each ingestion run.
+**PR 5 · Matching build** (built). Source records → people → households with
+the rules and guards in section 4, by the `customers-build` job (hourly at
+:25; skipped when no source and no setting changed). Written in TypeScript, in
+memory (`services/customers/src/match/build.ts`), reusing PR 2's normalizing.
+Writes `customers.source_records`, `people`, `households`,
+`household_members`, `match_links` (which rule linked what, and links refused)
+and `match_stats` (counts only, kept per build), and appends id changes to
+`customers.person_id_changes`. Decisions made while building:
+- *Email needs compatible first names too.* A family email shared by two
+  parents doesn't make them one person; it links their household, as a
+  shared phone does. A booking with no name still joins by email.
+- *No person ever holds two incompatible first names* (the safety cap), so a
+  chain like Christopher ~ Chris ~ Christina stops at Christina.
+- *Campers aren't matched* (each is a Campminder PersonID); they're members
+  of their Household ID, and both homes for a camper with two.
+- *Households* join on the same address and unit with a matching last name,
+  a shared phone with a matching last name, or a shared email between
+  different first names; never into one with more than 3 last names.
+  Organization contacts stay out of households.
+- *Guards:* role addresses, any email, phone or address seen with more than 3
+  last names, and `@calleva.org` (a default; `customers_admin.match_exclusions`
+  replaces it once Settings has a list: kinds `email_domain`, `email`,
+  `phone`, `address`, `max_last_names`).
+- *Stable ids:* a person or household keeps the id most of its records had
+  last build (bigger groups choose first); merges and splits are written to
+  `customers.person_id_changes` (the build account can't write
+  `customers_admin`), so notes and tags can follow in PR 8.
 
 **PR 6 · Customers API and match preview.** The `customers-api` service,
 the `/customers-api` route on data.calleva.org, the access list

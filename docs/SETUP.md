@@ -286,6 +286,17 @@ about 2.5 minutes. One company failing doesn't stop the others (logged as
 `fareharbor company failed`, counted in `companiesFailed`). A run cut off at its 20-minute
 limit logs status `partial` and the next run carries on.
 
+**Matching build** (`customers-build`, a Cloud Run job at :25 past every hour,
+deployed automatically, as the `customers-build` account). Reads every
+`raw_contacts` table, joins records into people and households
+(docs/CUSTOMER_DATABASE.md, section 4 and PR 5), and replaces the `customers`
+tables; skipped when nothing changed since the last build. Logs counts only
+(`build finished`: records, people, households, people in more than one
+source, links, blocked links, id changes). Every deploy runs its self-check
+(each query and load on `_selfcheck_` scratch tables with made-up people, then
+dropped). Nothing on the website uses these tables until the match preview
+(PR 6).
+
 **New connector secrets** (for example a second FareHarbor company's keys)
 are readable by the connectors only once they're granted: run
 `bash infra/setup.sh` again after storing them (it grants every `fareharbor-*`

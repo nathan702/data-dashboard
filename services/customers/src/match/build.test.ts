@@ -1,0 +1,190 @@
+import { describe, expect, it } from "vitest";
+import { DEMO_CONTACTS } from "../demo.js";
+import type { ContactRecord } from "../types.js";
+import { buildMatches, DEFAULT_SETTINGS, stableIds, type BuildResult, type PreviousIds } from "./build.js";
+
+const personOf = (res: BuildResult, key: string) => res.sourceRecords.find((r) => `${r.source}:${r.sourceId}` === key)!.personId;
+const householdsOf = (res: BuildResult, key: string) => res.sourceRecords.find((r) => `${r.source}:${r.sourceId}` === key)!.householdIds;
+const stat = (res: BuildResult, metric: string, dimension: string) => res.stats.find((s) => s.metric === metric && s.dimension === dimension)?.value;
+const rec = (over: Partial<ContactRecord> & { sourceId: string }): ContactRecord => ({
+  source: "fareharbor", kind: "customer", firstName: null, lastName: null, emails: [], phones: [], address: null, ...over,
+});
+const previousFrom = (res: BuildResult) => new Map<string, PreviousIds>(res.sourceRecords.map((r) => [`${r.source}:${r.sourceId}`, { personId: r.personId, householdIds: r.householdIds }]));
+
+describe("people", () => {
+  const res = buildMatches(DEMO_CONTACTS, new Map());
+
+  it("join on email, across +tags and gmail dots", () => {
+    expect(personOf(res, "fareharbor:fh-9001")).toBe(personOf(res, "campminder:cm-1001")); // +mhf tag
+    expect(personOf(res, "fareharbor:fh-9201")).toBe(personOf(res, "hubspot:hs-4001")); // gmail dots, googlemail
+  });
+
+  it("join on a phone when the first names are compatible (Tom ~ Thomas)", () => {
+    expect(personOf(res, "shopify:sh-7001")).toBe(personOf(res, "campminder:cm-1002"));
+    const tom = res.people.find((p) => p.personId === personOf(res, "campminder:cm-1002"))!;
+    expect(tom.firstName).toBe("Thomas"); // Campminder's name wins
+    expect(tom.sources).toEqual(["campminder", "shopify"]);
+    expect(tom.emailConsent).toBe(false); // Shopify says unsubscribed
+  });
+
+  it("don't join a shared family phone with different first names, but put them in one household", () => {
+    expect(personOf(res, "fareharbor:fh-9101")).not.toBe(personOf(res, "campminder:cm-1201"));
+    expect(householdsOf(res, "fareharbor:fh-9101")).toEqual(householdsOf(res, "campminder:cm-1201"));
+    expect(res.links.some((l) => l.rule === "phone_name" && l.blocked && l.reason === "different_first_names")).toBe(true);
+  });
+
+  it("never merge people through a school's office email or phone", () => {
+    expect(personOf(res, "hubspot:hs-4101")).not.toBe(personOf(res, "hubspot:hs-4102"));
+    expect(householdsOf(res, "hubspot:hs-4101")).not.toEqual(householdsOf(res, "hubspot:hs-4102"));
+  });
+
+  it("keep campers as they are", () => {
+    const camper = res.people.find((p) => p.personId === personOf(res, "campminder:cm-1003"))!;
+    expect(camper.kind).toBe("camper");
+    expect(camper.recordCount).toBe(1);
+  });
+
+  it("don't merge spouses who share one email", () => {
+    const r = buildMatches(
+      [
+        rec({ source: "campminder", sourceId: "household:1:F1P1", kind: "guardian", firstName: "Dana", lastName: "Fox", emails: ["foxfamily@example.com"], sourceHouseholdId: "1" }),
+        rec({ source: "campminder", sourceId: "household:1:F1P2", kind: "guardian", firstName: "Robin", lastName: "Fox", emails: ["foxfamily@example.com"], sourceHouseholdId: "1" }),
+        rec({ sourceId: "co:b1", firstName: "Robin", lastName: "Fox", emails: ["FoxFamily@example.com"] }),
+        rec({ sourceId: "co:b2", emails: ["foxfamily@example.com"] }), // no name: joins the first person
+      ],
+      new Map(),
+    );
+    expect(personOf(r, "campminder:household:1:F1P1")).not.toBe(personOf(r, "campminder:household:1:F1P2"));
+    expect(personOf(r, "fareharbor:co:b1")).toBe(personOf(r, "campminder:household:1:F1P2"));
+    expect(personOf(r, "fareharbor:co:b2")).toBe(personOf(r, "campminder:household:1:F1P1"));
+    expect(new Set(r.sourceRecords.flatMap((x) => x.householdIds)).size).toBe(1);
+  });
+
+  it("join on address and unit with the same last name and a compatible first name, not across apartments", () => {
+    const r = buildMatches(
+      [
+        rec({ sourceId: "a", firstName: "Katherine", lastName: "Moss", address: { line1: "400 Elm Street Apt 3B", line2: null, city: null, state: null, zip: "20850" } }),
+        rec({ sourceId: "b", firstName: "Kate", lastName: "Moss", address: { line1: "400 Elm St", line2: "Apartment 3B", city: null, state: null, zip: "20850" } }),
+        rec({ sourceId: "c", firstName: "Kate", lastName: "Moss", address: { line1: "400 Elm St", line2: "Apt 5C", city: null, state: null, zip: "20850" } }),
+      ],
+      new Map(),
+    );
+    expect(personOf(r, "fareharbor:a")).toBe(personOf(r, "fareharbor:b"));
+    expect(personOf(r, "fareharbor:c")).not.toBe(personOf(r, "fareharbor:a"));
+    expect(stat(r, "person_links", "address_name")).toBe(1);
+  });
+
+  it("never chain incompatible names into one person (Chris → Christopher, Chris → Christina)", () => {
+    const r = buildMatches(
+      [
+        rec({ sourceId: "1", firstName: "Christopher", lastName: "Lane", emails: ["c.lane@example.com"] }),
+        rec({ sourceId: "2", firstName: "Chris", lastName: "Lane", emails: ["c.lane@example.com"], phones: ["202-555-0150"] }),
+        rec({ sourceId: "3", firstName: "Christina", lastName: "Lane", phones: ["202-555-0150"] }),
+      ],
+      new Map(),
+    );
+    expect(personOf(r, "fareharbor:1")).toBe(personOf(r, "fareharbor:2"));
+    expect(personOf(r, "fareharbor:3")).not.toBe(personOf(r, "fareharbor:2"));
+  });
+
+  it("leave out identifiers seen with more than three last names, and excluded domains", () => {
+    const names = ["Ames", "Bell", "Cruz", "Diaz"];
+    const r = buildMatches(
+      [
+        ...names.map((n, i) => rec({ sourceId: `s${i}`, firstName: "Jo", lastName: n, phones: ["202-555-0177"] })),
+        rec({ sourceId: "w1", firstName: "Sam", lastName: "Hart", emails: ["sam@calleva.org"] }),
+        rec({ sourceId: "w2", firstName: "Sam", lastName: "Hartley", emails: ["sam@calleva.org"] }),
+      ],
+      new Map(),
+    );
+    expect(new Set(names.map((_, i) => personOf(r, `fareharbor:s${i}`))).size).toBe(4);
+    expect(stat(r, "guarded", "phone")).toBe(1);
+    expect(personOf(r, "fareharbor:w1")).not.toBe(personOf(r, "fareharbor:w2"));
+    // Settings can drop the domain default.
+    const r2 = buildMatches([rec({ sourceId: "w1", firstName: "Sam", emails: ["sam@calleva.org"] }), rec({ sourceId: "w2", firstName: "Sam", emails: ["sam@calleva.org"] })], new Map(), { ...DEFAULT_SETTINGS, excludedEmailDomains: [] });
+    expect(personOf(r2, "fareharbor:w1")).toBe(personOf(r2, "fareharbor:w2"));
+  });
+});
+
+describe("households", () => {
+  const res = buildMatches(DEMO_CONTACTS, new Map());
+
+  it("follow Campminder household ids; a camper with two homes is in both", () => {
+    expect(householdsOf(res, "campminder:cm-1001")).toEqual(householdsOf(res, "campminder:cm-1003"));
+    const r = buildMatches(
+      [
+        rec({ source: "campminder", sourceId: "person:9", kind: "camper", firstName: "Ada", lastName: "Reyes", sourceHouseholdId: "77" }),
+        rec({ source: "campminder", sourceId: "household:77:F1P1", kind: "guardian", firstName: "Ngozi", lastName: "Okonkwo", emails: ["n@example.com"], sourceHouseholdId: "77" }),
+        rec({ source: "campminder", sourceId: "household:77:F2P1", kind: "guardian", firstName: "Mateo", lastName: "Reyes", emails: ["m@example.com"], sourceHouseholdId: "77:F2" }),
+      ],
+      new Map(),
+    );
+    // Ada is a camper in household 77; her parents' homes are 77 and 77:F2.
+    expect(householdsOf(r, "campminder:household:77:F1P1")).not.toEqual(householdsOf(r, "campminder:household:77:F2P1"));
+    expect(r.households).toHaveLength(2);
+    expect(r.members.filter((m) => m.role === "camper")).toHaveLength(1);
+  });
+
+  it("take in a FareHarbor customer at the same address with the same last name", () => {
+    const r = buildMatches(
+      [
+        rec({ source: "campminder", sourceId: "household:5:F1P1", kind: "guardian", firstName: "Ana", lastName: "Silva", address: { line1: "3 Mill Rd", line2: null, city: null, state: null, zip: "20837" }, sourceHouseholdId: "5" }),
+        rec({ sourceId: "x", firstName: "Joao", lastName: "Silva", address: { line1: "3 Mill Road", line2: null, city: null, state: null, zip: "20837" } }),
+        rec({ sourceId: "y", firstName: "Pat", lastName: "Kim", address: { line1: "3 Mill Road", line2: null, city: null, state: null, zip: "20837" } }),
+      ],
+      new Map(),
+    );
+    expect(householdsOf(r, "fareharbor:x")).toEqual(householdsOf(r, "campminder:household:5:F1P1"));
+    expect(householdsOf(r, "fareharbor:y")).not.toEqual(householdsOf(r, "campminder:household:5:F1P1"));
+    expect(r.households.find((h) => h.householdId === householdsOf(r, "fareharbor:x")[0])!.label).toBe("Silva household");
+  });
+
+  it("don't grow past three last names", () => {
+    const g = (hh: string, slot: string, first: string, last: string, phones: string[] = []) =>
+      rec({ source: "campminder", sourceId: `household:${hh}:${slot}`, kind: "guardian", firstName: first, lastName: last, phones, sourceHouseholdId: hh });
+    // Two households, each with two last names, sharing an Ames phone: joining them would make four.
+    const r = buildMatches([g("1", "F1P1", "Kay", "Ames", ["202-555-0160"]), g("1", "F1P2", "Lou", "Bell"), g("2", "F1P1", "Max", "Ames", ["202-555-0160"]), g("2", "F1P2", "Ned", "Cruz"), g("2", "F2P1", "Oli", "Diaz")], new Map());
+    expect(r.links.some((l) => l.rule === "household_phone" && l.reason === "too_many_last_names")).toBe(true);
+    expect(r.households).toHaveLength(2);
+  });
+});
+
+describe("ids that survive rebuilds", () => {
+  it("stay the same when nothing changed", () => {
+    const first = buildMatches(DEMO_CONTACTS, new Map());
+    const second = buildMatches(DEMO_CONTACTS, previousFrom(first));
+    expect(second.sourceRecords.map((r) => [r.personId, r.householdIds])).toEqual(first.sourceRecords.map((r) => [r.personId, r.householdIds]));
+    expect(second.idChanges).toEqual([]);
+  });
+
+  it("keep the id with more history on a merge, and say which went where", () => {
+    const a = rec({ sourceId: "a1", firstName: "Lee", lastName: "Park", emails: ["lee@example.com"] });
+    const a2 = rec({ sourceId: "a2", firstName: "Lee", lastName: "Park", emails: ["lee@example.com"] });
+    const b = rec({ sourceId: "b1", firstName: "Lee", lastName: "Park", phones: ["202-555-0144"] });
+    const first = buildMatches([a, a2, b], new Map());
+    const keep = personOf(first, "fareharbor:a1");
+    const lose = personOf(first, "fareharbor:b1");
+    expect(keep).not.toBe(lose);
+    // Lee adds the phone to a booking: now one person.
+    const second = buildMatches([a, { ...a2, phones: ["202-555-0144"] }, b], previousFrom(first));
+    expect(personOf(second, "fareharbor:b1")).toBe(keep);
+    expect(second.idChanges).toContainEqual({ kind: "person", oldId: lose, newId: keep, reason: "merged" });
+  });
+
+  it("let the larger part keep the id on a split", () => {
+    const ids = stableIds([["x1", "x2"], ["x3"]], () => ["p_old"], "p_", "person");
+    expect(ids.ids[0]).toBe("p_old");
+    expect(ids.ids[1]).not.toBe("p_old");
+    expect(ids.changes).toEqual([{ kind: "person", oldId: "p_old", newId: ids.ids[1], reason: "split" }]);
+  });
+});
+
+describe("preview statistics", () => {
+  it("count people per source and overlaps, numbers only", () => {
+    const res = buildMatches(DEMO_CONTACTS, new Map());
+    expect(stat(res, "overlap_people", "campminder+fareharbor")).toBe(1); // Alexandra
+    expect(stat(res, "total", "records")).toBe(DEMO_CONTACTS.length);
+    for (const s of res.stats) expect(typeof s.value).toBe("number");
+    expect(JSON.stringify(res.stats)).not.toMatch(/example|Brightwater|555/);
+  });
+});
