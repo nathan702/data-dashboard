@@ -169,6 +169,13 @@ for sa in "$CUST_INGEST_SA" "$CUST_BUILD_SA" "$CUST_API_SA"; do secret_reader ps
 for s in $FAREHARBOR_SECRETS; do
   case "$s" in fareharbor-companies|*-client-id|*-client-secret) secret_reader "$s" "$CUST_INGEST_SA" ;; esac
 done
+# Campminder contacts: the id of the CRM export sheet the campminder-sync robot
+# writes (that sheet is shared with customers-ingest as Viewer, nobody else here).
+if gcloud secrets describe campminder-contacts-sheet-id >/dev/null 2>&1; then
+  secret_reader campminder-contacts-sheet-id "$CUST_INGEST_SA"
+else
+  echo "   (no campminder-contacts-sheet-id secret yet: Campminder contacts stay off)"
+fi
 
 echo "==> Who else can read every dataset (project-level roles): check this list"
 gcloud projects get-iam-policy "$PROJECT_ID" --flatten='bindings[].members' \

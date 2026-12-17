@@ -19,6 +19,7 @@ export const CONTACT_SCHEMA: TableField[] = [
   { name: "zip", type: "STRING" },
   { name: "source_household_id", type: "STRING" },
   { name: "email_consent", type: "BOOL" },
+  { name: "birth_year", type: "INT64" },
   { name: "row_hash", type: "STRING" },
   { name: "seen_at", type: "TIMESTAMP" },
 ];
@@ -44,6 +45,7 @@ function toRow(r: ContactRecord, seenAt: string) {
     zip: r.address?.zip ?? null,
     source_household_id: r.sourceHouseholdId ?? null,
     email_consent: r.emailConsent ?? null,
+    birth_year: r.birthYear ?? null,
     row_hash: rowHash(r),
     seen_at: seenAt,
   };
@@ -63,6 +65,7 @@ function fromRow(source: ContactTable, row: Record<string, unknown>): ContactRec
     address: hasAddress ? { line1: s(row.address_line1), line2: s(row.address_line2), city: s(row.city), state: s(row.state), zip: s(row.zip) } : null,
     sourceHouseholdId: s(row.source_household_id),
     emailConsent: typeof row.email_consent === "boolean" ? row.email_consent : null,
+    birthYear: typeof row.birth_year === "number" ? row.birth_year : row.birth_year == null ? null : Number(row.birth_year),
   };
 }
 
@@ -87,7 +90,12 @@ export class BigQueryContactStore implements ContactStore {
   private async ensure(name: string, schema: TableField[]) {
     const t = this.table(name);
     const [exists] = await t.exists();
-    if (!exists) await t.create({ schema: { fields: schema } });
+    if (!exists) return void (await t.create({ schema: { fields: schema } }));
+    // Tables made before a column was added get it (new columns are always nullable).
+    const [meta] = await t.getMetadata();
+    const have = new Set<string>((meta.schema?.fields ?? []).map((f: TableField) => f.name));
+    const add = schema.filter((f) => !have.has(f.name!));
+    if (add.length) await this.retrying(() => t.setMetadata({ schema: { fields: [...(meta.schema?.fields ?? []), ...add] } }));
   }
   async ensureTables(source: ContactTable) {
     await this.ensure(source, CONTACT_SCHEMA);
@@ -151,9 +159,9 @@ export class BigQueryContactStore implements ContactStore {
   async deleteIds(source: ContactTable, ids: string[]) {
     if (ids.length === 0) return 0;
     let n = 0;
-    for (let i = 0; i < ids.length; i += 500) {
+    for (let i = 0; i < ids.length; i += 5000) {
       // Ids are ours (source:uuid); still, only safe characters reach the SQL.
-      const chunk = ids.slice(i, i + 500).filter((id) => /^[A-Za-z0-9:_.-]+$/.test(id));
+      const chunk = ids.slice(i, i + 5000).filter((id) => /^[A-Za-z0-9:_.-]+$/.test(id));
       if (!chunk.length) continue;
       await this.query(`DELETE FROM \`${this.dataset}.${source}\` WHERE source_id IN (${chunk.map((id) => `'${id}'`).join(", ")})`);
       n += chunk.length;
