@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Link, NavLink, Navigate, useLocation, useParams, useSearchParams } from "react-router-dom";
+import { Link, NavLink, Navigate, useParams, useSearchParams } from "react-router-dom";
 import {
   isPreviewView,
   KEPT_APART_REASON_LABELS,
@@ -42,18 +42,6 @@ function stats(list: PreviewStat[]) {
   return { get, dims };
 }
 
-function CustomersNav() {
-  const { pathname } = useLocation();
-  return (
-    <nav className="settings-tabs" aria-label="Customers">
-      <NavLink to="/customers" className={() => (pathname.startsWith("/customers/access") ? "" : "active")} end>
-        Match preview
-      </NavLink>
-      <NavLink to="/customers/access">Access</NavLink>
-    </nav>
-  );
-}
-
 function Page({ title, note, back, children }: { title: string; note?: ReactNode; back?: ReactNode; children: ReactNode }) {
   return (
     <div className="page">
@@ -64,22 +52,20 @@ function Page({ title, note, back, children }: { title: string; note?: ReactNode
         </div>
         {note && <p className="freshness-note">{note}</p>}
       </header>
-      <CustomersNav />
       {children}
     </div>
   );
 }
 
-/** Only for people on the customer access list; admins only for everything built so far. */
-export function CustomersGate({ children }: { children: ReactNode }) {
+/** Admins only, for everything built so far; others on the list see a note. */
+export function AdminOnlyCrm({ children }: { children: ReactNode }) {
   const me = useCustomersMe();
-  if (me.isLoading) return <div className="loading">Loading…</div>;
-  if (!me.data?.level) return <Navigate to="/" replace />;
+  if (!me.data) return null;
   if (me.data.level !== "admin") {
     return (
       <div className="page">
         <header className="page-header">
-          <h1>Customers</h1>
+          <h1>CRM</h1>
         </header>
         <p className="muted">Search and household pages aren't built yet. Admins are checking how records are matched first.</p>
       </div>
@@ -125,7 +111,7 @@ function SimpleTable({ head, children, empty }: { head: string[]; children: Reac
 }
 
 function PersonLink({ id, children }: { id: string | null; children: ReactNode }) {
-  return id ? <Link to={`/customers/person/${id}`}>{children}</Link> : <>{children}</>;
+  return id ? <Link to={`/crm/person/${id}`}>{children}</Link> : <>{children}</>;
 }
 
 // ---- Summary ----
@@ -180,7 +166,7 @@ export function CustomersHome() {
               {reasons.map((r) => (
                 <tr key={r.dimension}>
                   <td>
-                    <Link to={`/customers/preview/kept_apart?reason=${r.dimension}`}>{KEPT_APART_REASON_LABELS[r.dimension] ?? r.dimension}</Link>
+                    <Link to={`/crm/preview/kept_apart?reason=${r.dimension}`}>{KEPT_APART_REASON_LABELS[r.dimension] ?? r.dimension}</Link>
                   </td>
                   <td className="num">{n(r.value)}</td>
                 </tr>
@@ -193,7 +179,7 @@ export function CustomersHome() {
             {PREVIEW_VIEWS.map((v) => (
               <tr key={v}>
                 <td>
-                  <Link to={`/customers/preview/${v}`}>{PREVIEW_VIEW_INFO[v].label}</Link>
+                  <Link to={`/crm/preview/${v}`}>{PREVIEW_VIEW_INFO[v].label}</Link>
                 </td>
                 <td className="wrap">{PREVIEW_VIEW_INFO[v].description}</td>
               </tr>
@@ -253,7 +239,7 @@ function HouseholdRows({ rows }: { rows: PreviewHouseholdRow[] }) {
       {rows.map((r) => (
         <tr key={r.householdId}>
           <td>
-            <Link to={`/customers/household/${r.householdId}`}>{r.label}</Link>
+            <Link to={`/crm/household/${r.householdId}`}>{r.label}</Link>
           </td>
           <td>{[r.city, r.state, r.zip].filter(Boolean).join(", ") || "–"}</td>
           <td className="num">{n(r.memberCount)}</td>
@@ -315,7 +301,7 @@ function IdChangeRows({ rows }: { rows: PreviewIdChangeRow[] }) {
           <td>{r.changedAt ? timeAgo(r.changedAt) : "–"}</td>
           <td>{r.kind === "person" ? "Person" : "Household"}</td>
           <td>{r.oldId}</td>
-          <td>{r.kind === "person" ? <PersonLink id={r.newId}>{r.newId}</PersonLink> : <Link to={`/customers/household/${r.newId}`}>{r.newId}</Link>}</td>
+          <td>{r.kind === "person" ? <PersonLink id={r.newId}>{r.newId}</PersonLink> : <Link to={`/crm/household/${r.newId}`}>{r.newId}</Link>}</td>
           <td>{r.reason === "merged" ? "Joined into the new id" : "Split off from the old id"}</td>
         </tr>
       ))}
@@ -330,7 +316,7 @@ export function PreviewListPage() {
   const reason = params.get("reason") ?? "";
   const valid = isPreviewView(view);
   const { data, error, isFetching } = usePreviewList(valid ? view : "largest_people", page, reason);
-  if (!valid) return <Navigate to="/customers" replace />;
+  if (!valid) return <Navigate to="/crm" replace />;
   const set = (next: { page?: number; reason?: string }) => {
     const p = new URLSearchParams();
     const r = next.reason ?? reason;
@@ -339,10 +325,10 @@ export function PreviewListPage() {
     setParams(p);
   };
   return (
-    <Page title={PREVIEW_VIEW_INFO[view].label} back={<Link to="/customers">← Match preview</Link>} note={PREVIEW_VIEW_INFO[view].description}>
+    <Page title={PREVIEW_VIEW_INFO[view].label} back={<Link to="/crm">← Match preview</Link>} note={PREVIEW_VIEW_INFO[view].description}>
       <div className="segmented">
         {PREVIEW_VIEWS.map((v) => (
-          <NavLink key={v} to={`/customers/preview/${v}`} className={({ isActive }) => (isActive ? "active" : "")}>
+          <NavLink key={v} to={`/crm/preview/${v}`} className={({ isActive }) => (isActive ? "active" : "")}>
             {PREVIEW_VIEW_INFO[v].label}
           </NavLink>
         ))}
@@ -426,7 +412,7 @@ export function PersonPage() {
   const { data, error } = usePreviewPerson(id);
   const p = data?.person;
   return (
-    <Page title={p ? nameOf(p.firstName, p.lastName) : "Person"} back={<Link to="/customers/preview/largest_people">← Largest people</Link>} note={p ? `${p.personId} · from the latest build` : undefined}>
+    <Page title={p ? nameOf(p.firstName, p.lastName) : "Person"} back={<Link to="/crm/preview/largest_people">← Largest people</Link>} note={p ? `${p.personId} · from the latest build` : undefined}>
       <Problem error={error} />
       {data && p && (
         <>
@@ -445,7 +431,7 @@ export function PersonPage() {
                   ? data.households.map((h, i) => (
                       <span key={h.householdId}>
                         {i > 0 && ", "}
-                        <Link to={`/customers/household/${h.householdId}`}>{h.label}</Link> ({plural(h.memberCount, "member")})
+                        <Link to={`/crm/household/${h.householdId}`}>{h.label}</Link> ({plural(h.memberCount, "member")})
                       </span>
                     ))
                   : "–",
@@ -475,7 +461,7 @@ export function HouseholdPage() {
   const h = data?.household;
   const roles: Record<string, string> = { camper: "Camper", guardian: "Parent / guardian", other: "Other" };
   return (
-    <Page title={h?.label ?? "Household"} back={<Link to="/customers/preview/largest_households">← Largest households</Link>} note={h ? `${h.householdId} · from the latest build` : undefined}>
+    <Page title={h?.label ?? "Household"} back={<Link to="/crm/preview/largest_households">← Largest households</Link>} note={h ? `${h.householdId} · from the latest build` : undefined}>
       <Problem error={error} />
       {data && h && (
         <>

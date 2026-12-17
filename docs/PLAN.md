@@ -297,7 +297,7 @@ unmatched is "Unassigned" and flagged.
     `docs/CUSTOMER_DATABASE.md` (what's stored, access, retention, removal,
     matching, email sync, and the build by session and pull request).
     PRs 1–6 built: datasets and accounts, Campminder and FareHarbor
-    contacts, the matching build, and the Customers tab with the admins'
+    contacts, the matching build, and the CRM (its own mode of the site, at `/crm`) with the admins'
     match preview (access list in Firestore `config/customerAccess`).
 16. **Intranet with single sign-on**: launcher at `tools.calleva.org` (the
     webmaster delegates that subdomain with one NS record); apps at

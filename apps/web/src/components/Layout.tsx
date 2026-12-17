@@ -49,7 +49,7 @@ function AdvancedMenu() {
 export function Layout() {
   const { user, signOut } = useAuth();
   const me = useMe();
-  // Shown only to people on the customer access list (customers-api checks it again on every request).
+  // The CRM switch shows only for people on the customer access list (customers-api checks it again on every request).
   const customers = useCustomersMe();
   const tabs = useTabs();
   const { search } = useLocation();
@@ -69,7 +69,6 @@ export function Layout() {
             </NavLink>
           ))}
           <NavLink to="/reports">Reports</NavLink>
-          {customers.data?.level && <NavLink to="/customers">Customers</NavLink>}
           <button type="button" className="nav-button" onClick={() => setCustomizing(true)} title="Choose and order your tabs">
             ⚙ Tabs
           </button>
@@ -77,10 +76,15 @@ export function Layout() {
         </nav>
         <div className="user">
           <span className="muted user-email">{user?.email}</span>
+          {customers.data?.level && (
+            <NavLink to="/crm" className="button" title="Switch to the CRM">
+              CRM
+            </NavLink>
+          )}
           <NavLink to="/me/notifications" className="nav-button" title="Your digests and alerts">
             🔔 Notifications
           </NavLink>
-          <button type="button" className="button button-ghost" onClick={() => void signOut()}>
+          <button type="button" className="button button-ghost" title={user?.email ? `Signed in as ${user.email}` : undefined} onClick={() => void signOut()}>
             Sign out
           </button>
         </div>
