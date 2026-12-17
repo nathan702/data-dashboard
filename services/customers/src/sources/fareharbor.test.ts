@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { ingest, selfCheck } from "../job.js";
+import { fareharborSurvey, ingest, selfCheck } from "../job.js";
 import { isRateLimit } from "../bigqueryStore.js";
 import { makeLogger } from "../log.js";
 import { emailRemovalHash } from "../removal.js";
 import { MemorySecrets } from "../secrets.js";
 import { MemoryContactStore } from "../store.js";
-import { contactFromBooking, FareharborContacts } from "./fareharbor.js";
+import { contactFromBooking, FareharborContacts, fieldLabel } from "./fareharbor.js";
 
 const KEY = "k".repeat(64);
 const SECRETS = {
@@ -262,5 +262,32 @@ describe("BigQuery rate limits", () => {
     expect(isRateLimit({ message: "x", errors: [{ reason: "rateLimitExceeded" }] })).toBe(true);
     expect(isRateLimit(new Error("Unrecognized name: kye"))).toBe(false);
     expect(isRateLimit(null)).toBe(false);
+  });
+});
+
+describe("FareHarbor field survey", () => {
+  it("counts field paths and guest custom fields, logging names and counts only", async () => {
+    const withGuests = {
+      ...booking("g1", "2026-06-01T00:00:00Z", { name: "Erik Lindqvist", email: "erik.l@example.com" }),
+      customers: [
+        { pk: 1, custom_field_values: [{ custom_field: { name: "Guest Full Name" }, display_value: "Ada Okonkwo" }, { custom_field: { name: "Guest Email" }, display_value: "ada@example.org" }] },
+        { pk: 2, custom_field_values: [{ custom_field: { name: "Guest Full Name" }, display_value: "" }] },
+      ],
+    };
+    const api = fakeApi({ calleva: [withGuests as ReturnType<typeof booking>] });
+    const lines: string[] = [];
+    const ok = await fareharborSurvey(new MemorySecrets(SECRETS), new MemoryContactStore(), makeLogger((l) => lines.push(l)), api.fetchImpl);
+    expect(ok).toBe(true);
+    const all = lines.join("\n");
+    const field = (col: string) => JSON.parse(lines.find((l) => l.includes(`"column":"${col}"`))!);
+    expect(field("guest_field.guest_full_name")).toMatchObject({ seen: 2, withValue: 1 });
+    expect(field("guest_field.guest_email")).toMatchObject({ seen: 1, emailLike: 1 });
+    expect(field("booking.contact.email")).toMatchObject({ emailLike: 1 });
+    expect(all).not.toMatch(/Ada|Okonkwo|Erik|example\.(com|org)|peanuts|grandma/);
+  });
+
+  it("makes labels the logger accepts", () => {
+    expect(fieldLabel("booking.customers.custom_field_values.custom_field.name")).toMatch(/^[a-z][a-z0-9_.:-]{0,40}$/);
+    expect(fieldLabel("guest_field.Waiver – Signed (Y/N)?")).toBe("guest_field.waiver_signed_y_n");
   });
 });
