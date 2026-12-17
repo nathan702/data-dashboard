@@ -1,0 +1,92 @@
+import { BigQueryContactStore } from "./bigqueryStore.js";
+import { makeLogger, type Logger } from "./log.js";
+import { SecretManagerStore, type SecretStore } from "./secrets.js";
+import { FareharborContacts } from "./sources/fareharbor.js";
+import type { ContactStore } from "./store.js";
+import type { ContactRecord } from "./types.js";
+
+/**
+ * The customers-ingest Cloud Run job. Steps (the job's argument):
+ * - "ingest" (default, hourly): every contact source that's ready.
+ * - "selfcheck" (each deploy): runs every BigQuery query ingestion uses
+ *   against a scratch table with one made-up row, and fails if any is
+ *   rejected. Prints counts only.
+ */
+export const PSEUDONYMIZATION_SECRET = "pseudonymization-key";
+
+export async function selfCheck(store: ContactStore, log: Logger): Promise<boolean> {
+  const probe: ContactRecord = {
+    source: "fareharbor",
+    sourceId: "selfcheck:probe-1",
+    kind: "customer",
+    firstName: "Probe",
+    lastName: "Selfcheck",
+    emails: ["probe@example.com"],
+    phones: ["+12025550199"],
+    address: { line1: "1 Example St", line2: "Apt 1", city: "Poolesville", state: "MD", zip: "20837" },
+    sourceHouseholdId: "hh-probe",
+    emailConsent: true,
+  };
+  const checks: Array<[string, () => Promise<boolean>]> = [
+    ["tables_exist_or_created", async () => (await store.ensureTables("selfcheck"), true)],
+    ["upsert_inserts", async () => (await store.upsert("selfcheck", [probe])) === 1 && (await store.all("selfcheck")).some((r) => r.sourceId === probe.sourceId)],
+    ["upsert_replaces", async () => {
+      await store.upsert("selfcheck", [{ ...probe, lastName: "Selfcheck-2", emails: [] }]);
+      const rows = (await store.all("selfcheck")).filter((r) => r.sourceId === probe.sourceId);
+      return rows.length === 1 && rows[0]!.lastName === "Selfcheck-2" && rows[0]!.emails.length === 0 && rows[0]!.address?.line2 === "Apt 1";
+    }],
+    ["delete_by_id", async () => (await store.deleteIds("selfcheck", [probe.sourceId]), (await store.all("selfcheck")).length === 0)],
+    ["cursor_round_trip", async () => {
+      const value = new Date().toISOString();
+      await store.setCursor("selfcheck:cursor", value);
+      return (await store.getCursor("selfcheck:cursor")) === value;
+    }],
+    ["removals_readable", async () => Array.isArray(await store.removalHashes())],
+  ];
+  let ok = true;
+  for (const [name, run] of checks) {
+    try {
+      const passed = await run();
+      log.info("selfcheck", { step: name, ok: passed });
+      ok &&= passed;
+    } catch (err) {
+      log.error("selfcheck", err, { step: name });
+      ok = false;
+    }
+  }
+  return ok;
+}
+
+export async function ingest(secrets: SecretStore, store: ContactStore, log: Logger): Promise<boolean> {
+  const key = await secrets.get(PSEUDONYMIZATION_SECRET);
+  if (!key) {
+    log.error("ingest", new Error("the pseudonymization key isn't readable"));
+    return false;
+  }
+  let ok = true;
+  try {
+    const fh = await new FareharborContacts({ secrets, store, log, pseudonymizationKey: key }).run();
+    log.info("contacts ingested", { source: "fareharbor", status: fh.status, ...fh.counts });
+  } catch (err) {
+    log.error("contacts ingest failed", err, { source: "fareharbor" });
+    ok = false;
+  }
+  return ok;
+}
+
+async function main() {
+  const log = makeLogger();
+  const projectId = process.env.GCP_PROJECT_ID;
+  if (!projectId) throw new Error("GCP_PROJECT_ID is not set");
+  const store = new BigQueryContactStore(projectId, "raw_contacts", "customers_admin", process.env.BQ_LOCATION ?? "US");
+  const step = process.argv[2] ?? "ingest";
+  const ok = step === "selfcheck" ? await selfCheck(store, log) : await ingest(new SecretManagerStore(projectId), store, log);
+  process.exitCode = ok ? 0 : 1;
+}
+
+if (process.argv[1]?.endsWith("job.js")) {
+  main().catch((err) => {
+    makeLogger().error("job crashed", err);
+    process.exitCode = 1;
+  });
+}

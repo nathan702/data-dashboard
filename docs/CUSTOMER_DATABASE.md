@@ -405,8 +405,12 @@ birth year on import.
   section 2), shared with `customers-ingest` as Viewer; I add its id to
   `infra/config.sh`.
 
-**PR 4 · FareHarbor contacts.** Booking contact blocks into
-`raw_contacts.fareharbor`, keyed by booking id.
+**PR 4 · FareHarbor contacts** (built). Booking contact blocks into
+`raw_contacts.fareharbor`, keyed by company and booking id, by the
+`customers-ingest` job (hourly), which PR 4 deploys with its self-check.
+Cursors are kept in `raw_contacts._state` (the account has no Firestore
+access). Removals are read from `customers_admin.removals` (column `hash`)
+once the API creates that table.
 - *You:* two `gcloud secrets add-iam-policy-binding` commands per company
   (given in the PR) so `customers-ingest` can read the FareHarbor keys.
 

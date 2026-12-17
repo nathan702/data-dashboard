@@ -247,6 +247,18 @@ connected source still syncs. The connectors treat a secret they can't read
 as "not connected", so a source showing Not connected means it lost access:
 send me its name.
 
+**Contact ingestion** (`customers-ingest`, a Cloud Run job at :50 past every
+hour, deployed automatically). FareHarbor: each booking's contact block (name,
+email, phone, "subscribe to email updates") into `raw_contacts.fareharbor`, one
+row per booking, using the existing FareHarbor keys; everything since 2019 on
+the first runs (resuming where each stops), new bookings after that, and every
+booking again weekly for edited contact details. Custom-field answers, notes
+and participants are never read. Removed people are dropped before writing.
+Runs log counts only (bookings, contacts, with email / phone / name, removed):
+Cloud Run → Jobs → customers-ingest → Logs. Every deploy also runs the job's
+self-check (each BigQuery query it uses, on a scratch table with one made-up
+row); a failure fails the deploy.
+
 **New connector secrets** (for example a second FareHarbor company's keys)
 are readable by the connectors only once they're granted: run
 `bash infra/setup.sh` again after storing them (it grants every `fareharbor-*`

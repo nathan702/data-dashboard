@@ -1,0 +1,150 @@
+import { describe, expect, it } from "vitest";
+import { selfCheck } from "../job.js";
+import { makeLogger } from "../log.js";
+import { emailRemovalHash } from "../removal.js";
+import { MemorySecrets } from "../secrets.js";
+import { MemoryContactStore } from "../store.js";
+import { contactFromBooking, FareharborContacts } from "./fareharbor.js";
+
+const KEY = "k".repeat(64);
+const SECRETS = {
+  "fareharbor-companies": "calleva, theriverschool",
+  "fareharbor-calleva-client-id": "id1",
+  "fareharbor-calleva-client-secret": "s1",
+  "fareharbor-theriverschool-client-id": "id2",
+  "fareharbor-theriverschool-client-secret": "s2",
+};
+
+const booking = (uuid: string, createdAt: string, contact: Record<string, unknown>) => ({
+  uuid,
+  created_at: createdAt,
+  contact,
+  custom_field_values: [{ name: "Allergies", value: "peanuts" }],
+  note: "call grandma",
+});
+
+/** A fake FareHarbor: bookings per company, filtered by created_after and paged. */
+function fakeApi(bookings: Record<string, ReturnType<typeof booking>[]>) {
+  const calls: URL[] = [];
+  const fetchImpl = (async (input: string | URL) => {
+    const url = new URL(String(input));
+    calls.push(url);
+    if (url.pathname.endsWith("/authentication/token/")) return new Response(JSON.stringify({ token: "t" }), { status: 200 });
+    const company = url.searchParams.get("company_shortname")!;
+    const after = Date.parse(url.searchParams.get("created_after")!);
+    const offset = Number(url.searchParams.get("offset"));
+    const limit = Number(url.searchParams.get("limit"));
+    const rows = (bookings[company] ?? []).filter((b) => Date.parse(b.created_at) >= after).sort((a, b) => a.created_at.localeCompare(b.created_at));
+    return new Response(JSON.stringify({ data: rows.slice(offset, offset + limit) }), { status: 200 });
+  }) as typeof fetch;
+  return { fetchImpl, calls };
+}
+
+function reader(store: MemoryContactStore, api: ReturnType<typeof fakeApi>, now = "2026-12-17T12:00:00Z", lines: string[] = []) {
+  return new FareharborContacts({
+    secrets: new MemorySecrets(SECRETS),
+    store,
+    log: makeLogger((l) => lines.push(l)),
+    pseudonymizationKey: KEY,
+    fetchImpl: api.fetchImpl,
+    sleep: async () => {},
+    now: () => new Date(now),
+  });
+}
+
+describe("booking contacts", () => {
+  it("keep only name, email, phone and the subscribe box", () => {
+    const r = contactFromBooking(booking("u1", "2026-01-01T00:00:00Z", { name: "Erik Lindqvist", email: "erik.l@example.com", phone: "202-555-0121", is_subscribed_for_email_updates: true }), "calleva")!;
+    expect(r).toEqual({
+      source: "fareharbor", sourceId: "calleva:u1", kind: "customer", firstName: "Erik", lastName: "Lindqvist",
+      emails: ["erik.l@example.com"], phones: ["202-555-0121"], address: null, emailConsent: true,
+    });
+    expect(JSON.stringify(r)).not.toMatch(/peanuts|grandma|Allergies/);
+  });
+  it("prefer the normalized phone and split first/last when given separately", () => {
+    const r = contactFromBooking(booking("u2", "2026-01-01T00:00:00Z", { first_name: "Sam", last_name: "Achterberg", phone: "(202) 555-0150", normalized_phone: "+12025550150" }), "calleva")!;
+    expect(r.firstName).toBe("Sam");
+    expect(r.phones).toEqual(["+12025550150"]);
+    expect(r.emailConsent).toBeNull();
+  });
+  it("skip bookings with nothing to identify anyone by", () => {
+    expect(contactFromBooking(booking("u3", "2026-01-01T00:00:00Z", { name: "", email: "" }), "calleva")).toBeNull();
+    expect(contactFromBooking({ contact: { email: "x@example.com" } }, "calleva")).toBeNull();
+  });
+});
+
+describe("FareHarbor contacts run", () => {
+  const many = Array.from({ length: 230 }, (_, i) =>
+    booking(`b${i}`, new Date(Date.parse("2024-01-01T00:00:00Z") + i * 3_600_000).toISOString(), { name: `Guest Number${i}`, email: `guest${i}@example.com` }),
+  );
+
+  it("reads every booking on the first run, across pages and companies, and keeps a cursor", async () => {
+    const store = new MemoryContactStore();
+    const api = fakeApi({ calleva: many, theriverschool: [booking("r1", "2025-05-01T00:00:00Z", { name: "Ada Okonkwo", email: "ada@example.org" })] });
+    const res = await reader(store, api).run();
+    expect(res.status).toBe("ok");
+    expect(res.counts.contacts).toBe(231);
+    const stored = await store.all("fareharbor");
+    expect(stored).toHaveLength(231);
+    expect(stored.map((r) => r.sourceId)).toContain("theriverschool:r1");
+    expect(await store.getCursor("fareharbor:new:calleva")).toBe(many[229]!.created_at);
+    expect(await store.getCursor("fareharbor:full_done:calleva")).toBeTruthy();
+  });
+
+  it("asks only for new bookings next time, and skips the weekly re-read within the week", async () => {
+    const store = new MemoryContactStore();
+    const api = fakeApi({ calleva: many });
+    await reader(store, api).run();
+    const before = api.calls.length;
+    await reader(store, api, "2026-12-18T12:00:00Z").run();
+    const later = api.calls.slice(before).filter((u) => u.pathname.endsWith("/bookings/"));
+    expect(later.every((u) => Date.parse(u.searchParams.get("created_after")!) > Date.parse("2024-01-10T00:00:00Z"))).toBe(true);
+    // A week on, everything is read again.
+    const mark = api.calls.length;
+    await reader(store, api, "2026-12-25T12:00:00Z").run();
+    expect(api.calls.slice(mark).some((u) => u.searchParams.get("created_after")?.startsWith("2018-12-31"))).toBe(true);
+  });
+
+  it("never stores a removed person, and purges one removed after storing", async () => {
+    const store = new MemoryContactStore();
+    const api = fakeApi({ calleva: many.slice(0, 5) });
+    store.removals = [emailRemovalHash("GUEST1@example.com", KEY)!];
+    const res = await reader(store, api).run();
+    expect((await store.all("fareharbor")).map((r) => r.sourceId)).not.toContain("calleva:b1");
+    expect(res.counts.removed).toBe(1);
+    store.removals.push(emailRemovalHash("guest2@example.com", KEY)!);
+    await store.setCursor("fareharbor:new:calleva", "2030-01-01T00:00:00Z"); // nothing new to read
+    await reader(store, api).run();
+    expect((await store.all("fareharbor")).map((r) => r.sourceId)).not.toContain("calleva:b2");
+  });
+
+  it("reports not connected without companies or keys", async () => {
+    const store = new MemoryContactStore();
+    const r = new FareharborContacts({ secrets: new MemorySecrets({}), store, log: makeLogger(() => {}), pseudonymizationKey: KEY });
+    expect((await r.run()).status).toBe("not_connected");
+  });
+
+  it("logs counts only, never a contact detail", async () => {
+    const lines: string[] = [];
+    const store = new MemoryContactStore();
+    await reader(store, fakeApi({ calleva: many.slice(0, 3) }), undefined, lines).run();
+    const all = lines.join("\n");
+    expect(all).not.toMatch(/@example|Guest|Number/);
+  });
+});
+
+describe("deploy self-check", () => {
+  it("passes on a working store and logs no probe details", async () => {
+    const lines: string[] = [];
+    expect(await selfCheck(new MemoryContactStore(), makeLogger((l) => lines.push(l)))).toBe(true);
+    expect(lines.join("\n")).not.toMatch(/probe@|Selfcheck|Example St/);
+    expect(lines).toHaveLength(6);
+  });
+  it("fails when a query fails", async () => {
+    const store = new MemoryContactStore();
+    store.getCursor = async () => {
+      throw new Error("Query error: Unrecognized name: kye at [1:8]");
+    };
+    expect(await selfCheck(store, makeLogger(() => {}))).toBe(false);
+  });
+});
