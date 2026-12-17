@@ -1,15 +1,45 @@
 import { DEMO_CONTACTS } from "../demo.js";
 import type { Logger } from "../log.js";
+import { activityKeys, buildActivity } from "./activity.js";
 import { buildMatches } from "./build.js";
 import type { BuildStore } from "./store.js";
 
 const FINGERPRINT_KEY = "fingerprint";
 
 /**
- * One matching build (the customers-build job, hourly at :25): skipped when no
- * source table and no setting changed since the last build. Logs counts only.
+ * Activity from the marts (activity.ts), for the people and households of the
+ * latest build. Rewritten every run: the marts change every 15 minutes even
+ * when no contact did. Logs counts only.
  */
-export async function runBuild(store: BuildStore, log: Logger, now = () => new Date()): Promise<boolean> {
+export async function refreshActivity(store: BuildStore, log: Logger, key: string, now = () => new Date()): Promise<boolean> {
+  try {
+    const previous = await store.readPrevious();
+    if (previous.size === 0) {
+      log.info("activity skipped", { status: "no_build" });
+      return true;
+    }
+    const [camp, bookings] = await Promise.all([store.readCampActivity(), store.readBookingActivity()]);
+    const res = buildActivity(previous, camp, bookings, key);
+    await store.writeActivity(res, now().toISOString());
+    log.info("activity refreshed", { status: "ok", personRows: res.people.length, householdRows: res.households.length, ...res.totals });
+    return true;
+  } catch (err) {
+    log.error("activity failed", err);
+    return false;
+  }
+}
+
+/**
+ * One matching build (the customers-build job, hourly at :25): skipped when no
+ * source table and no setting changed since the last build; then the activity
+ * from the marts, every run. Logs counts only.
+ */
+export async function runBuild(store: BuildStore, log: Logger, key: string, now = () => new Date()): Promise<boolean> {
+  const matched = await runMatching(store, log, now);
+  return (await refreshActivity(store, log, key, now)) && matched;
+}
+
+async function runMatching(store: BuildStore, log: Logger, now: () => Date): Promise<boolean> {
   const started = Date.now();
   try {
     const fp = await store.fingerprint();
@@ -50,8 +80,10 @@ export async function runBuild(store: BuildStore, log: Logger, now = () => new D
  * scratch tables with made-up people, then drops them. Reads only a few real
  * source rows (to check the query and mapping), and logs pass/fail per step.
  */
-export async function buildSelfCheck(real: BuildStore, scratch: BuildStore & { dropScratch(): Promise<void> }, log: Logger): Promise<boolean> {
+export async function buildSelfCheck(real: BuildStore, scratch: BuildStore & { dropScratch(): Promise<void> }, log: Logger, key: string): Promise<boolean> {
   let firstIds: string[] = [];
+  let realPrevious: Awaited<ReturnType<BuildStore["readPrevious"]>> = new Map();
+  let marts: { camp: Awaited<ReturnType<BuildStore["readCampActivity"]>>; bookings: Awaited<ReturnType<BuildStore["readBookingActivity"]>> } = { camp: [], bookings: [] };
   const checks: Array<[string, () => Promise<boolean>]> = [
     ["fingerprint_query", async () => typeof (await real.fingerprint()) === "string"],
     ["settings_readable", async () => (await real.readSettings()).maxLastNames > 0],
@@ -67,6 +99,32 @@ export async function buildSelfCheck(real: BuildStore, scratch: BuildStore & { d
       const prev = await scratch.readPrevious();
       const res = buildMatches(DEMO_CONTACTS, prev);
       return prev.size === DEMO_CONTACTS.length && JSON.stringify(res.sourceRecords.map((r) => r.personId)) === JSON.stringify(firstIds);
+    }],
+    // Activity (PR 7): the marts read as the run reads them, joined to the
+    // latest real build, written to scratch tables, and its totals checked
+    // against the marts' own counts for the same records, counted in SQL.
+    ["activity_marts_readable", async () => {
+      realPrevious = await real.readPrevious();
+      const [camp, bookings] = await Promise.all([real.readCampActivity(), real.readBookingActivity()]);
+      marts = { camp, bookings };
+      return Array.isArray(camp) && Array.isArray(bookings);
+    }],
+    ["camper_hashes_found", async () => {
+      // The keyed hash must be the marts' camper_hash: if no camper of the
+      // latest build has a session in the marts, it isn't.
+      const keys = activityKeys(realPrevious.keys(), key);
+      const hashes = new Set(marts.camp.map((r) => r.camperHash));
+      const campers = keys.filter((k) => k.kind === "camper");
+      const found = campers.filter((k) => hashes.has(k.key)).length;
+      log.info("build selfcheck activity keys", { camperRecords: campers.length, campersWithSessions: found, martCampers: hashes.size, bookingRecords: keys.length - campers.length, bookingsFound: marts.bookings.length });
+      return campers.length === 0 || hashes.size === 0 || found > 0;
+    }],
+    ["activity_write_and_totals", async () => {
+      const res = buildActivity(realPrevious, marts.camp, marts.bookings, key);
+      await scratch.writeActivity(res, new Date().toISOString());
+      const [written, expected] = await Promise.all([scratch.readActivityTotals(), scratch.martTotalsFor(activityKeys(realPrevious.keys(), key))]);
+      log.info("build selfcheck activity totals", { written: written.campSessions, expected: expected.campSessions, bookingsWritten: written.bookings, bookingsExpected: expected.bookings, guestsWritten: written.guests, guestsExpected: expected.guests });
+      return written.campSessions === expected.campSessions && written.bookings === expected.bookings && written.guests === expected.guests;
     }],
     ["state_round_trip", async () => {
       const v = new Date().toISOString();

@@ -22,19 +22,20 @@ import { timeAgo } from "../lib/format";
 import { useCustomerAccess, useCustomersMe, usePreviewHousehold, usePreviewList, usePreviewPerson, usePreviewSummary, useSaveCustomerAccess } from "../lib/customers";
 
 /**
- * The Customers tab (customer database, docs/CUSTOMER_DATABASE.md): for now
- * the admins' Match preview and the access list. The customers-api checks
- * the access list on every request; this page only follows what it says.
+ * The CRM's admin pages (customer database, docs/CUSTOMER_DATABASE.md): the
+ * Match preview and the access list; search and the viewers' person and
+ * household pages are in Crm.tsx. The customers-api checks the access list
+ * on every request; these pages only follow what it says.
  */
-const n = (v: number | null | undefined) => (v ?? 0).toLocaleString("en-US");
-const nameOf = (first: string | null, last: string | null) => [first, last].filter(Boolean).join(" ") || "(no name)";
+export const n = (v: number | null | undefined) => (v ?? 0).toLocaleString("en-US");
+export const nameOf = (first: string | null, last: string | null) => [first, last].filter(Boolean).join(" ") || "(no name)";
 const sourceLabel = (s: string) => SOURCE_LABELS[s] ?? s;
-const kindLabel = (k: string) => PERSON_KIND_LABELS[k] ?? k;
-const sourcesText = (xs: string[]) => xs.map(sourceLabel).join(", ");
-const addressText = (a: PreviewAddress | null) => (a ? [[a.line1, a.line2].filter(Boolean).join(" "), a.city, [a.state, a.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ") : "–");
+export const kindLabel = (k: string) => PERSON_KIND_LABELS[k] ?? k;
+export const sourcesText = (xs: string[]) => xs.map(sourceLabel).join(", ");
+export const addressText = (a: PreviewAddress | null) => (a ? [[a.line1, a.line2].filter(Boolean).join(" "), a.city, [a.state, a.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ") : "–");
 /** street|unit|zip as matching saw it, readable. */
 const addressKeyText = (k: string | null) => (k ? k.split("|").filter(Boolean).join(", ") : "–");
-const plural = (count: number, one: string, many = `${one}s`) => `${n(count)} ${count === 1 ? one : many}`;
+export const plural = (count: number, one: string, many = `${one}s`) => `${n(count)} ${count === 1 ? one : many}`;
 
 function stats(list: PreviewStat[]) {
   const get = (metric: string, dimension: string) => list.find((s) => s.metric === metric && s.dimension === dimension)?.value ?? 0;
@@ -42,7 +43,7 @@ function stats(list: PreviewStat[]) {
   return { get, dims };
 }
 
-function Page({ title, note, back, children }: { title: string; note?: ReactNode; back?: ReactNode; children: ReactNode }) {
+export function Page({ title, note, back, children }: { title: string; note?: ReactNode; back?: ReactNode; children: ReactNode }) {
   return (
     <div className="page">
       <header className="page-header">
@@ -57,29 +58,20 @@ function Page({ title, note, back, children }: { title: string; note?: ReactNode
   );
 }
 
-/** Admins only, for everything built so far; others on the list see a note. */
+/** Admins only (Match preview, Access); others on the list are sent to Search. */
 export function AdminOnlyCrm({ children }: { children: ReactNode }) {
   const me = useCustomersMe();
   if (!me.data) return null;
-  if (me.data.level !== "admin") {
-    return (
-      <div className="page">
-        <header className="page-header">
-          <h1>CRM</h1>
-        </header>
-        <p className="muted">Search and household pages aren't built yet. Admins are checking how records are matched first.</p>
-      </div>
-    );
-  }
+  if (me.data.level !== "admin") return <Navigate to="/crm" replace />;
   return <>{children}</>;
 }
 
-function Problem({ error }: { error: Error | null }) {
+export function Problem({ error }: { error: Error | null }) {
   return error ? <div className="error-banner">Couldn't load this: {error.message}</div> : null;
 }
 
 /** A column heading; "#" at the end marks a number column (right-aligned). */
-function SimpleTable({ head, children, empty }: { head: string[]; children: ReactNode; empty?: boolean }) {
+export function SimpleTable({ head, children, empty }: { head: string[]; children: ReactNode; empty?: boolean }) {
   return (
     <div className="table-card">
       <div className="table-scroll">
@@ -111,7 +103,7 @@ function SimpleTable({ head, children, empty }: { head: string[]; children: Reac
 }
 
 function PersonLink({ id, children }: { id: string | null; children: ReactNode }) {
-  return id ? <Link to={`/crm/person/${id}`}>{children}</Link> : <>{children}</>;
+  return id ? <Link to={`/crm/preview/person/${id}`}>{children}</Link> : <>{children}</>;
 }
 
 // ---- Summary ----
@@ -239,7 +231,7 @@ function HouseholdRows({ rows }: { rows: PreviewHouseholdRow[] }) {
       {rows.map((r) => (
         <tr key={r.householdId}>
           <td>
-            <Link to={`/crm/household/${r.householdId}`}>{r.label}</Link>
+            <Link to={`/crm/preview/household/${r.householdId}`}>{r.label}</Link>
           </td>
           <td>{[r.city, r.state, r.zip].filter(Boolean).join(", ") || "–"}</td>
           <td className="num">{n(r.memberCount)}</td>
@@ -301,7 +293,7 @@ function IdChangeRows({ rows }: { rows: PreviewIdChangeRow[] }) {
           <td>{r.changedAt ? timeAgo(r.changedAt) : "–"}</td>
           <td>{r.kind === "person" ? "Person" : "Household"}</td>
           <td>{r.oldId}</td>
-          <td>{r.kind === "person" ? <PersonLink id={r.newId}>{r.newId}</PersonLink> : <Link to={`/crm/household/${r.newId}`}>{r.newId}</Link>}</td>
+          <td>{r.kind === "person" ? <PersonLink id={r.newId}>{r.newId}</PersonLink> : <Link to={`/crm/preview/household/${r.newId}`}>{r.newId}</Link>}</td>
           <td>{r.reason === "merged" ? "Joined into the new id" : "Split off from the old id"}</td>
         </tr>
       ))}
@@ -316,7 +308,7 @@ export function PreviewListPage() {
   const reason = params.get("reason") ?? "";
   const valid = isPreviewView(view);
   const { data, error, isFetching } = usePreviewList(valid ? view : "largest_people", page, reason);
-  if (!valid) return <Navigate to="/crm" replace />;
+  if (!valid) return <Navigate to="/crm/preview" replace />;
   const set = (next: { page?: number; reason?: string }) => {
     const p = new URLSearchParams();
     const r = next.reason ?? reason;
@@ -325,7 +317,7 @@ export function PreviewListPage() {
     setParams(p);
   };
   return (
-    <Page title={PREVIEW_VIEW_INFO[view].label} back={<Link to="/crm">← Match preview</Link>} note={PREVIEW_VIEW_INFO[view].description}>
+    <Page title={PREVIEW_VIEW_INFO[view].label} back={<Link to="/crm/preview">← Match preview</Link>} note={PREVIEW_VIEW_INFO[view].description}>
       <div className="segmented">
         {PREVIEW_VIEWS.map((v) => (
           <NavLink key={v} to={`/crm/preview/${v}`} className={({ isActive }) => (isActive ? "active" : "")}>
@@ -363,7 +355,7 @@ export function PreviewListPage() {
 
 // ---- Person and household ----
 
-function Facts({ rows }: { rows: Array<[string, ReactNode]> }) {
+export function Facts({ rows }: { rows: Array<[string, ReactNode]> }) {
   return (
     <div className="table-card">
       <table className="facts">
@@ -405,14 +397,18 @@ function RecordRows({ rows, current }: { rows: PreviewSourceRecord[]; current?: 
   );
 }
 
-const consentText = (c: boolean | null) => (c === true ? "Opted in (a source says so)" : c === false ? "Unsubscribed (a source says so)" : "Not known");
+export const consentText = (c: boolean | null) => (c === true ? "Opted in (a source says so)" : c === false ? "Unsubscribed (a source says so)" : "Not known");
 
 export function PersonPage() {
   const { id } = useParams();
   const { data, error } = usePreviewPerson(id);
   const p = data?.person;
   return (
-    <Page title={p ? nameOf(p.firstName, p.lastName) : "Person"} back={<Link to="/crm/preview/largest_people">← Largest people</Link>} note={p ? `${p.personId} · from the latest build` : undefined}>
+    <Page
+      title={p ? nameOf(p.firstName, p.lastName) : "Person"}
+      back={<Link to="/crm/preview/largest_people">← Largest people</Link>}
+      note={p ? <>{p.personId} · match details from the latest build · <Link to={`/crm/person/${p.personId}`}>Person page</Link></> : undefined}
+    >
       <Problem error={error} />
       {data && p && (
         <>
@@ -431,7 +427,7 @@ export function PersonPage() {
                   ? data.households.map((h, i) => (
                       <span key={h.householdId}>
                         {i > 0 && ", "}
-                        <Link to={`/crm/household/${h.householdId}`}>{h.label}</Link> ({plural(h.memberCount, "member")})
+                        <Link to={`/crm/preview/household/${h.householdId}`}>{h.label}</Link> ({plural(h.memberCount, "member")})
                       </span>
                     ))
                   : "–",
@@ -461,7 +457,11 @@ export function HouseholdPage() {
   const h = data?.household;
   const roles: Record<string, string> = { camper: "Camper", guardian: "Parent / guardian", other: "Other" };
   return (
-    <Page title={h?.label ?? "Household"} back={<Link to="/crm/preview/largest_households">← Largest households</Link>} note={h ? `${h.householdId} · from the latest build` : undefined}>
+    <Page
+      title={h?.label ?? "Household"}
+      back={<Link to="/crm/preview/largest_households">← Largest households</Link>}
+      note={h ? <>{h.householdId} · match details from the latest build · <Link to={`/crm/household/${h.householdId}`}>Household page</Link></> : undefined}
+    >
       <Problem error={error} />
       {data && h && (
         <>
@@ -501,7 +501,7 @@ export function HouseholdPage() {
 const LEVELS = [
   { key: "admins", label: "Admins", help: "Everything, including this list and the match preview." },
   { key: "sensitive", label: "Sensitive", help: "Viewers who can also see notes and financial aid (once those are built)." },
-  { key: "viewers", label: "Viewers", help: "Search and household pages (once those are built)." },
+  { key: "viewers", label: "Viewers", help: "Search, and the person and household pages." },
 ] as const;
 
 export function AccessPage() {
@@ -513,7 +513,7 @@ export function AccessPage() {
   }, [data]);
   const lines = (s: string) => s.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
   return (
-    <Page title="Access" note="Who can open the Customers tab. Unlike the dashboard, someone on no list can't open anything here.">
+    <Page title="Access" note="Who can open the CRM. Unlike the dashboard, someone on no list can't open anything here.">
       <Problem error={error} />
       {draft && data && (
         <form

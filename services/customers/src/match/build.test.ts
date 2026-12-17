@@ -39,7 +39,7 @@ describe("people", () => {
   });
 
   it("keep campers as they are", () => {
-    const camper = res.people.find((p) => p.personId === personOf(res, "campminder:cm-1003"))!;
+    const camper = res.people.find((p) => p.personId === personOf(res, "campminder:person:1003"))!;
     expect(camper.kind).toBe("camper");
     expect(camper.recordCount).toBe(1);
   });
@@ -138,7 +138,7 @@ describe("households", () => {
   const res = buildMatches(DEMO_CONTACTS, new Map());
 
   it("follow Campminder household ids; a camper with two homes is in both", () => {
-    expect(householdsOf(res, "campminder:cm-1001")).toEqual(householdsOf(res, "campminder:cm-1003"));
+    expect(householdsOf(res, "campminder:cm-1001")).toEqual(householdsOf(res, "campminder:person:1003"));
     const r = buildMatches(
       [
         rec({ source: "campminder", sourceId: "person:9", kind: "camper", firstName: "Ada", lastName: "Reyes", sourceHouseholdId: "77" }),

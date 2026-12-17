@@ -1,8 +1,9 @@
 import express, { type NextFunction, type Request, type Response } from "express";
-import { customerAccessListSchema, isPreviewView, KEPT_APART_REASON_LABELS, type CustomerAccessResponse, type CustomersMeResponse } from "@dash/shared";
+import { customerAccessListSchema, isPreviewView, KEPT_APART_REASON_LABELS, type CrmSearchResponse, type CustomerAccessResponse, type CustomersMeResponse } from "@dash/shared";
 import type { Logger } from "../log.js";
+import { parseSearch } from "../match/search.js";
 import { cleanAccessList, identify, requireLevel, type AccessListStore, type AuthDeps } from "./access.js";
-import { isHouseholdId, isPersonId, type AdminStore, type PreviewStore } from "./store.js";
+import { isHouseholdId, isPersonId, type AdminStore, type CrmStore, type PreviewStore } from "./store.js";
 
 export interface CustomersApiOptions {
   /** null: no sign-in (local development only; refused on Cloud Run). */
@@ -10,6 +11,8 @@ export interface CustomersApiOptions {
   allowedDomains: string[];
   access: AccessListStore;
   preview: PreviewStore;
+  /** Search and the person and household pages (viewers and up). */
+  crm: CrmStore;
   admin: AdminStore;
   log: Logger;
 }
@@ -19,9 +22,10 @@ export const BASE = "/customers-api";
 const MAX_PAGE = 2000;
 
 /**
- * The customers-api service (CUSTOMER_DATABASE.md 3.2 and 10). Every admin
- * view writes an access-log row (who, when, which view or id, how many rows)
- * before its data is sent; if the row can't be written, nothing is sent.
+ * The customers-api service (CUSTOMER_DATABASE.md 3.2 and 10). Every search,
+ * page and admin view writes an access-log row (who, when, which view or id,
+ * how many rows; for a search what it was read as, never its text) before its
+ * data is sent; if the row can't be written, nothing is sent.
  */
 export function createCustomersApi(opts: CustomersApiOptions) {
   const app = express();
@@ -49,7 +53,44 @@ export function createCustomersApi(opts: CustomersApiOptions) {
     res.json(body);
   });
 
+  const viewer = requireLevel("viewer");
   const admin = requireLevel("admin");
+
+  // Search sends its text in the body (POST), so it's never in a URL that
+  // Cloud Run or Firebase Hosting would write to their request logs.
+  api.post("/search", viewer, async (req, res) => {
+    const parsed = parseSearch((req.body as { q?: unknown } | undefined)?.q);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const out = await opts.crm.search(parsed.search);
+    await logged(req, "search", parsed.search.kind, out.people.length);
+    const body: CrmSearchResponse = { kind: parsed.search.kind, total: out.total, people: out.people };
+    res.json(body);
+  });
+
+  api.get("/person/:id", viewer, async (req, res) => {
+    const id = String(req.params.id);
+    const out = isPersonId(id) ? await opts.crm.personPage(id) : null;
+    await logged(req, "person_page", isPersonId(id) ? id : null, out ? 1 : 0);
+    if (!out) {
+      res.status(404).json({ error: "No such person" });
+      return;
+    }
+    res.json(out);
+  });
+
+  api.get("/household/:id", viewer, async (req, res) => {
+    const id = String(req.params.id);
+    const out = isHouseholdId(id) ? await opts.crm.householdPage(id) : null;
+    await logged(req, "household_page", isHouseholdId(id) ? id : null, out?.members.length ?? 0);
+    if (!out) {
+      res.status(404).json({ error: "No such household" });
+      return;
+    }
+    res.json(out);
+  });
 
   api.get("/preview/summary", admin, async (req, res) => {
     const summary = await opts.preview.summary();

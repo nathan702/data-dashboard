@@ -1,5 +1,10 @@
 import { BigQuery, type TableField } from "@google-cloud/bigquery";
 import {
+  CRM_SEARCH_LIMIT,
+  type CrmActivityRow,
+  type CrmHouseholdDetail,
+  type CrmPersonDetail,
+  type CrmSearchPerson,
   PREVIEW_PAGE_SIZE,
   type PreviewHouseholdDetail,
   type PreviewLinkRow,
@@ -11,12 +16,16 @@ import {
   type PreviewView,
 } from "@dash/shared";
 import { isRateLimit } from "../bigqueryStore.js";
-import type { AccessLogEntry, AdminStore, ListOptions, PreviewStore } from "./store.js";
+import type { ParsedSearch } from "../match/search.js";
+import { shapeMember, type AccessLogEntry, type AdminStore, type CrmStore, type ListOptions, type PreviewStore } from "./store.js";
 
 type Row = Record<string, unknown>;
-type Params = Record<string, string | number>;
+type Params = Record<string, string | number | boolean | string[]>;
 // Parameter names avoid BigQuery's reserved words (LIMIT, ROWS, AT, HASH…).
-const TYPES: Record<string, string> = { id: "STRING", page_limit: "INT64", page_offset: "INT64", reason: "STRING" };
+const TYPES: Record<string, string | string[]> = {
+  id: "STRING", page_limit: "INT64", page_offset: "INT64", reason: "STRING",
+  key_value: "STRING", first_names: ["STRING"], first_prefix: "STRING", last_name: "STRING", last_prefix: "BOOL",
+};
 
 const str = (v: unknown) => (typeof v === "string" ? v : v == null ? null : String(v));
 const num = (v: unknown) => (typeof v === "number" ? v : v == null ? 0 : Number(v));
@@ -55,11 +64,11 @@ export class BigQueryPreviewStore implements PreviewStore {
     this.bq = new BigQuery({ projectId });
   }
 
-  private t(name: string) {
+  protected t(name: string) {
     return `\`${this.dataset}.${name}\``;
   }
   /** Existing tables are remembered; a missing one is asked about again next time. */
-  private async has(...names: string[]) {
+  protected async has(...names: string[]) {
     for (const n of names) {
       if (this.known.has(n)) continue;
       const [e] = await this.bq.dataset(this.dataset).table(n).exists();
@@ -241,6 +250,147 @@ export class BigQueryPreviewStore implements PreviewStore {
       members: members.map((m) => ({ personId: String(m.person_id), role: String(m.role), kind: str(m.kind) ?? "customer", firstName: str(m.first_name), lastName: str(m.last_name), sources: arr(m.sources), recordCount: num(m.record_count) })),
       records: records.map(sourceRecord),
       links: links.map(linkRow),
+    };
+  }
+}
+
+const activityRow = (r: Row): CrmActivityRow => ({
+  season: num(r.season), businessLine: str(r.business_line) ?? "unassigned", campSessions: num(r.camp_sessions),
+  ...(r.campers === undefined ? {} : { campers: num(r.campers) }), bookings: num(r.bookings), guests: num(r.guests),
+});
+const householdRef = (v: unknown) => {
+  const h = (v ?? {}) as Row;
+  return { householdId: String(h.household_id), label: str(h.label) ?? "Household", role: str(h.role) ?? "other" };
+};
+
+/**
+ * The preview's store plus what viewers see (search, person and household
+ * pages). Searches look up customers.search_keys with typed parameters; the
+ * SQL for each kind of search is fixed, never built from the search text.
+ */
+export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmStore {
+  /** The person ids a search hits, as a CTE body, and its parameters. */
+  hitsSql(s: ParsedSearch): { sql: string; params: Params } {
+    const keys = this.t("search_keys");
+    const exact = (kind: string, value: string) => ({ sql: `SELECT DISTINCT person_id FROM ${keys} WHERE kind = '${kind}' AND value = @key_value`, params: { key_value: value } });
+    switch (s.kind) {
+      case "email":
+        return exact("email", s.email);
+      case "phone":
+        return exact("phone", s.phone);
+      case "zip":
+        return exact("zip", s.zip);
+      case "address":
+        return s.unit
+          ? exact("address", `${s.street}|${s.unit}`)
+          : { sql: `SELECT DISTINCT person_id FROM ${keys} WHERE kind = 'street' AND (value = @key_value OR STARTS_WITH(value, CONCAT(@key_value, ' ')))`, params: { key_value: s.street } };
+      case "name": {
+        const first = `SELECT person_id FROM ${keys} WHERE kind = 'first' AND (value IN UNNEST(@first_names) OR (@first_prefix != '' AND STARTS_WITH(value, @first_prefix)))`;
+        const last = `SELECT person_id FROM ${keys} WHERE kind = 'last' AND (value = @last_name OR (@last_prefix AND STARTS_WITH(value, @last_name)))`;
+        return {
+          sql: `${first} ${s.either ? "UNION DISTINCT" : "INTERSECT DISTINCT"} ${last}`,
+          params: { first_names: s.first, first_prefix: s.firstPrefix, last_name: s.last, last_prefix: s.lastPrefix },
+        };
+      }
+    }
+  }
+
+  async search(s: ParsedSearch, limit = CRM_SEARCH_LIMIT) {
+    if (!(await this.has("search_keys", "people", "households", "household_members"))) return { total: 0, people: [] };
+    const hits = this.hitsSql(s);
+    const out = await this.query(
+      `WITH hits AS (${hits.sql}),
+       hh AS (
+         SELECT m.person_id, ARRAY_AGG(STRUCT(h.household_id AS household_id, h.label AS label, m.role AS role) ORDER BY h.label, h.household_id) AS households
+         FROM ${this.t("household_members")} m JOIN ${this.t("households")} h USING (household_id)
+         WHERE m.person_id IN (SELECT person_id FROM hits)
+         GROUP BY m.person_id
+       ),
+       f AS (
+         SELECT p.person_id, p.kind, p.first_name, p.last_name, p.birth_year, p.city, p.state, p.zip, p.sources, hh.households
+         FROM ${this.t("people")} p JOIN hits USING (person_id) LEFT JOIN hh USING (person_id)
+       )
+       SELECT (SELECT COUNT(*) FROM f) AS total,
+         ARRAY(SELECT AS STRUCT * FROM f ORDER BY last_name, first_name, person_id LIMIT @page_limit) AS page_rows`,
+      { ...hits.params, page_limit: limit },
+    );
+    const rows = (out[0]?.page_rows as Row[] | undefined) ?? [];
+    return {
+      total: num(out[0]?.total),
+      people: rows.map((r): CrmSearchPerson => ({
+        personId: String(r.person_id), kind: str(r.kind) ?? "customer", firstName: str(r.first_name), lastName: str(r.last_name),
+        birthYear: r.kind === "camper" && r.birth_year != null ? num(r.birth_year) : null, city: str(r.city), state: str(r.state), zip: str(r.zip),
+        sources: arr(r.sources), households: Array.isArray(r.households) ? r.households.map(householdRef) : [],
+      })),
+    };
+  }
+
+  async personPage(id: string): Promise<CrmPersonDetail | null> {
+    if (!(await this.has("people", "households", "household_members"))) return null;
+    const [people, households, activity] = await Promise.all([
+      this.query(
+        `SELECT person_id, kind, first_name, last_name, emails, phones, address_line1, address_line2, city, state, zip, birth_year, email_consent, sources
+         FROM ${this.t("people")} WHERE person_id = @id`,
+        { id },
+      ),
+      this.query(
+        `SELECT h.household_id, h.label, m.role, h.member_count FROM ${this.t("household_members")} m JOIN ${this.t("households")} h USING (household_id)
+         WHERE m.person_id = @id ORDER BY h.label, h.household_id`,
+        { id },
+      ),
+      (await this.has("person_activity"))
+        ? this.query(`SELECT season, business_line, camp_sessions, bookings, guests FROM ${this.t("person_activity")} WHERE person_id = @id ORDER BY season DESC, business_line`, { id })
+        : Promise.resolve([] as Row[]),
+    ]);
+    const p = people[0];
+    if (!p) return null;
+    const camper = p.kind === "camper";
+    return {
+      person: {
+        personId: String(p.person_id), kind: str(p.kind) ?? "customer", firstName: str(p.first_name), lastName: str(p.last_name),
+        emails: camper ? [] : arr(p.emails), phones: camper ? [] : arr(p.phones), address: camper ? null : address(p),
+        birthYear: camper && p.birth_year != null ? num(p.birth_year) : null, emailConsent: !camper && typeof p.email_consent === "boolean" ? p.email_consent : null, sources: arr(p.sources),
+      },
+      households: households.map((h) => ({ ...householdRef(h), memberCount: num(h.member_count) })),
+      activity: activity.map(activityRow),
+    };
+  }
+
+  async householdPage(id: string): Promise<CrmHouseholdDetail | null> {
+    if (!(await this.has("people", "households", "household_members"))) return null;
+    const [households, members, activity] = await Promise.all([
+      this.query(`SELECT household_id, label, address_line1, address_line2, city, state, zip, member_count, camper_count, guardian_count FROM ${this.t("households")} WHERE household_id = @id`, { id }),
+      this.query(
+        `SELECT m.person_id, m.role, p.kind, p.first_name, p.last_name, p.birth_year, p.emails, p.phones, p.sources
+         FROM ${this.t("household_members")} m JOIN ${this.t("people")} p USING (person_id)
+         WHERE m.household_id = @id
+         ORDER BY CASE m.role WHEN 'guardian' THEN 0 WHEN 'camper' THEN 1 ELSE 2 END, p.last_name, p.first_name, m.person_id`,
+        { id },
+      ),
+      (await this.has("household_activity"))
+        ? this.query(
+            `SELECT season, business_line, camp_sessions, campers, bookings, guests, first_season, latest_season FROM ${this.t("household_activity")}
+             WHERE household_id = @id ORDER BY season DESC, business_line`,
+            { id },
+          )
+        : Promise.resolve([] as Row[]),
+    ]);
+    const h = households[0];
+    if (!h) return null;
+    return {
+      household: {
+        householdId: String(h.household_id), label: str(h.label) ?? "Household", address: address(h),
+        memberCount: num(h.member_count), camperCount: num(h.camper_count), guardianCount: num(h.guardian_count),
+        firstSeason: activity[0]?.first_season == null ? null : num(activity[0].first_season),
+        latestSeason: activity[0]?.latest_season == null ? null : num(activity[0].latest_season),
+      },
+      members: members.map((m) =>
+        shapeMember({
+          personId: String(m.person_id), role: str(m.role) ?? "other", kind: str(m.kind) ?? "customer", firstName: str(m.first_name), lastName: str(m.last_name),
+          birthYear: m.birth_year == null ? null : num(m.birth_year), emails: arr(m.emails), phones: arr(m.phones), sources: arr(m.sources),
+        }),
+      ),
+      activity: activity.map(activityRow),
     };
   }
 }

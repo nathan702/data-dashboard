@@ -198,3 +198,108 @@ export interface PreviewHouseholdDetail {
 }
 
 export const PREVIEW_PAGE_SIZE = 50;
+
+// ---- Search, person and household pages (viewers and up; PR 7) ----
+
+/** What one search box was read as. The access log keeps this and the result count, never the text. */
+export const CRM_SEARCH_KINDS = ["email", "phone", "zip", "address", "name"] as const;
+export type CrmSearchKind = (typeof CRM_SEARCH_KINDS)[number];
+export const CRM_SEARCH_KIND_LABELS: Record<CrmSearchKind, string> = {
+  email: "email",
+  phone: "phone number",
+  zip: "ZIP",
+  address: "street address",
+  name: "name",
+};
+/** At most this many people per search. */
+export const CRM_SEARCH_LIMIT = 50;
+
+export interface CrmHouseholdRef {
+  householdId: string;
+  label: string;
+  /** This person's role in it: camper, guardian or other. */
+  role: string;
+}
+
+export interface CrmSearchPerson {
+  personId: string;
+  kind: string;
+  firstName: string | null;
+  lastName: string | null;
+  /** Campers only. */
+  birthYear: number | null;
+  city: string | null;
+  state: string | null;
+  zip: string | null;
+  sources: string[];
+  households: CrmHouseholdRef[];
+}
+
+export interface CrmSearchResponse {
+  kind: CrmSearchKind;
+  /** People found; at most CRM_SEARCH_LIMIT are listed. */
+  total: number;
+  people: CrmSearchPerson[];
+}
+
+/** Activity per season and business line, from the marts (the build joins it in). */
+export interface CrmActivityRow {
+  season: number;
+  businessLine: string;
+  /** Enrolled camp sessions (Campminder). */
+  campSessions: number;
+  /** Households only: campers with an enrolled session. */
+  campers?: number;
+  /** FareHarbor bookings, not counting cancelled ones. */
+  bookings: number;
+  /** Guests on those bookings. */
+  guests: number;
+}
+
+export interface CrmPersonDetail {
+  person: {
+    personId: string;
+    kind: string;
+    firstName: string | null;
+    lastName: string | null;
+    /** Empty for campers: they're shown by name and birth year only. */
+    emails: string[];
+    phones: string[];
+    address: PreviewAddress | null;
+    birthYear: number | null;
+    emailConsent: boolean | null;
+    sources: string[];
+  };
+  households: Array<CrmHouseholdRef & { memberCount: number }>;
+  activity: CrmActivityRow[];
+}
+
+export interface CrmMember {
+  personId: string;
+  role: string;
+  kind: string;
+  firstName: string | null;
+  lastName: string | null;
+  /** Campers only. */
+  birthYear: number | null;
+  /** Empty for campers. */
+  emails: string[];
+  phones: string[];
+  sources: string[];
+}
+
+export interface CrmHouseholdDetail {
+  household: {
+    householdId: string;
+    label: string;
+    address: PreviewAddress | null;
+    memberCount: number;
+    camperCount: number;
+    guardianCount: number;
+    /** First and latest season with any activity; null when none. */
+    firstSeason: number | null;
+    latestSeason: number | null;
+  };
+  members: CrmMember[];
+  activity: CrmActivityRow[];
+}

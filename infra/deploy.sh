@@ -121,9 +121,12 @@ else
 fi
 
 echo "==> Customer database: matching build (Cloud Run job, hourly at :25; docs/CUSTOMER_DATABASE.md)"
-# Runs as customers-build: reads raw_contacts and customers_admin, writes the
-# customers dataset. Each deploy runs its self-check: every query and load,
-# on scratch tables with made-up people, which it then drops.
+# Runs as customers-build: reads raw_contacts, marts and customers_admin,
+# writes the customers dataset (people, households, search keys, and activity
+# joined in from the marts). Each deploy runs its self-check: every query and
+# load, on scratch tables with made-up people; activity from the real marts
+# for the latest build, on scratch tables, whose totals must equal the marts'
+# own counts for the same records. It then drops the scratch tables.
 CUST_BUILD_SA="customers-build@$PROJECT_ID.iam.gserviceaccount.com"
 BUILD_OK=1
 if gcloud iam service-accounts describe "$CUST_BUILD_SA" >/dev/null 2>&1; then
@@ -154,8 +157,9 @@ echo "==> Customer database: API (Cloud Run service customers-api; docs/CUSTOMER
 # /customers-api rewrite calls Cloud Run without credentials, so the service
 # allows unauthenticated invocation; it checks the sign-in and the customer
 # access list on every request. Each deploy runs its self-check as the same
-# account (customers-api-check job): every query the API runs, against the
-# real tables, and an access-log row written and read on a scratch table.
+# account (customers-api-check job): every query the API runs (preview,
+# each kind of search, person and household pages), against the real tables,
+# and an access-log row written and read on a scratch table.
 CUST_API_SA="customers-api@$PROJECT_ID.iam.gserviceaccount.com"
 CUST_API_OK=1
 if gcloud iam service-accounts describe "$CUST_API_SA" >/dev/null 2>&1; then
@@ -193,7 +197,7 @@ elif [ "$CUSTOMERS_OK" = 0 ]; then
   FAILED=1
 fi
 if [ "$BUILD_OK" = 1 ]; then
-  echo "   ok    customer database: matching build queries and loads run (customers)"
+  echo "   ok    customer database: matching build queries and loads run, activity totals match the marts (customers)"
 elif [ "$BUILD_OK" = 0 ]; then
   echo "   FAIL  customer database: matching build — Logs: Cloud Run → Jobs → customers-build → the build-selfcheck execution"
   FAILED=1
@@ -205,7 +209,7 @@ if [ "$CUST_API_OK" != skipped ]; then
   # Through the website, as a browser would call it, with no sign-in: must be refused (401).
   UNSIGNED=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "https://$PROJECT_ID.web.app/customers-api/me" 2>/dev/null || echo 000)
   if [ "$CUST_API_OK" = 1 ] && [ "$UNSIGNED" = 401 ]; then
-    echo "   ok    customer database: API queries run, unsigned requests refused"
+    echo "   ok    customer database: API queries run (preview, search, person and household pages), unsigned requests refused"
   elif [ "$CUST_API_OK" != 1 ]; then
     echo "   FAIL  customer database: API queries — Logs: Cloud Run → Jobs → customers-api-check → the latest execution"
     FAILED=1

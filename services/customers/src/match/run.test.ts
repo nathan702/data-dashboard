@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import { DEMO_CONTACTS, demoSecrets } from "../demo.js";
 import { makeLogger } from "../log.js";
 import { buildSelfCheck, runBuild } from "./run.js";
-import { MemoryBuildStore } from "./store.js";
+import { demoMarts, MemoryBuildStore } from "./store.js";
+
+const KEY = "k".repeat(40);
 
 describe("matching build job", () => {
   it("builds, then skips while nothing changed, then rebuilds keeping ids", async () => {
@@ -10,16 +12,18 @@ describe("matching build job", () => {
     store.records = DEMO_CONTACTS;
     const lines: string[] = [];
     const log = makeLogger((l) => lines.push(l));
-    expect(await runBuild(store, log)).toBe(true);
+    expect(await runBuild(store, log, KEY)).toBe(true);
     expect(store.writes).toBe(1);
     const ids = store.written!.sourceRecords.map((r) => r.personId);
 
-    expect(await runBuild(store, log)).toBe(true);
+    expect(await runBuild(store, log, KEY)).toBe(true);
     expect(store.writes).toBe(1);
-    expect(lines.at(-1)).toMatch(/unchanged/);
+    expect(lines.some((l) => /build skipped.*unchanged/.test(l))).toBe(true);
+    // Activity is rewritten every run, even when matching is skipped.
+    expect(store.activityWrites).toBe(2);
 
     store.records = [...DEMO_CONTACTS, { source: "fareharbor", sourceId: "fh-new", kind: "customer", firstName: "Ada", lastName: "Lovelace", emails: ["ada.l@example.com"], phones: [], address: null }];
-    expect(await runBuild(store, log)).toBe(true);
+    expect(await runBuild(store, log, KEY)).toBe(true);
     expect(store.writes).toBe(2);
     expect(store.written!.sourceRecords.slice(0, ids.length).map((r) => r.personId)).toEqual(ids);
   });
@@ -28,7 +32,7 @@ describe("matching build job", () => {
     const store = new MemoryBuildStore();
     store.records = DEMO_CONTACTS;
     const lines: string[] = [];
-    await runBuild(store, makeLogger((l) => lines.push(l)));
+    await runBuild(store, makeLogger((l) => lines.push(l)), KEY);
     const all = lines.join("\n");
     expect(all).toMatch(/"people":\d+/);
     for (const secret of demoSecrets()) expect(all).not.toContain(secret);
@@ -39,7 +43,7 @@ describe("matching build job", () => {
     store.fingerprint = async () => {
       throw new Error("Query error: Unrecognized name: row_hsh");
     };
-    expect(await runBuild(store, makeLogger(() => {}))).toBe(false);
+    expect(await runBuild(store, makeLogger(() => {}), KEY)).toBe(false);
   });
 });
 
@@ -48,9 +52,33 @@ describe("build self-check", () => {
     const real = new MemoryBuildStore();
     const scratch = Object.assign(new MemoryBuildStore(), { dropped: false, async dropScratch() { this.dropped = true; } });
     const lines: string[] = [];
-    expect(await buildSelfCheck(real, scratch, makeLogger((l) => lines.push(l)))).toBe(true);
+    expect(await buildSelfCheck(real, scratch, makeLogger((l) => lines.push(l)), KEY)).toBe(true);
     expect(scratch.dropped).toBe(true);
-    expect(lines).toHaveLength(8);
+    expect(lines.filter((l) => /"step"/.test(l))).toHaveLength(11);
+  });
+
+  it("checks activity on scratch tables against the marts' own totals for the real build's records", async () => {
+    const real = new MemoryBuildStore();
+    real.records = DEMO_CONTACTS;
+    real.marts = demoMarts(KEY);
+    await runBuild(real, makeLogger(() => {}), KEY);
+    const scratch = Object.assign(new MemoryBuildStore(), { marts: real.marts, dropped: false, async dropScratch() { this.dropped = true; } });
+    const lines: string[] = [];
+    expect(await buildSelfCheck(real, scratch, makeLogger((l) => lines.push(l)), KEY)).toBe(true);
+    // Juniper 6 sessions + Ada 2 (the unmatched camper's 4 don't count); two bookings, 6 guests.
+    expect(await scratch.readActivityTotals()).toEqual({ campSessions: 8, bookings: 2, guests: 6 });
+    expect(lines.join("\n")).toMatch(/"campersWithSessions":2/);
+    const all = lines.join("\n");
+    for (const secret of demoSecrets()) expect(all).not.toContain(secret);
+
+    // A different key (the hashes don't match the marts'): the self-check fails.
+    const scratch2 = Object.assign(new MemoryBuildStore(), { marts: real.marts, async dropScratch() {} });
+    expect(await buildSelfCheck(real, scratch2, makeLogger(() => {}), "x".repeat(40))).toBe(false);
+
+    // Totals that don't add up: fails.
+    const scratch3 = Object.assign(new MemoryBuildStore(), { marts: real.marts, async dropScratch() {} });
+    scratch3.martTotalsFor = async () => ({ campSessions: 9, bookings: 2, guests: 6 });
+    expect(await buildSelfCheck(real, scratch3, makeLogger(() => {}), KEY)).toBe(false);
   });
   it("fails when a query fails, and still drops the scratch tables", async () => {
     const real = new MemoryBuildStore();
@@ -58,7 +86,7 @@ describe("build self-check", () => {
       throw new Error("Access Denied: Table customers_admin.match_exclusions");
     };
     const scratch = Object.assign(new MemoryBuildStore(), { dropped: false, async dropScratch() { this.dropped = true; } });
-    expect(await buildSelfCheck(real, scratch, makeLogger(() => {}))).toBe(false);
+    expect(await buildSelfCheck(real, scratch, makeLogger(() => {}), KEY)).toBe(false);
     expect(scratch.dropped).toBe(true);
   });
 });

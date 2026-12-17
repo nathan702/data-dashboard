@@ -73,7 +73,7 @@ function takeUnit(words: string[]): { rest: string[]; unit: string } {
   return { rest: words, unit: "" };
 }
 
-function canonicalUnit(unit: string): string {
+export function canonicalUnit(unit: string): string {
   // "APT 4B" and "# 4B" and "UNIT 4B" are the same door: match on the value.
   const value = unit.split(" ").slice(1).join(" ");
   return value || unit;
@@ -83,15 +83,19 @@ function canonicalUnit(unit: string): string {
  * Standardize an address locally (no outside service). Null when there's no
  * street line or no way to place it (no ZIP and no city + state).
  */
-export function normalizeAddress(a: PostalAddress | null | undefined): NormalAddress | null {
-  if (!a) return null;
-  const line1 = clean(a.line1);
-  if (!line1) return null;
-  let { rest, unit } = takeUnit(line1.split(" "));
-  const line2 = clean(a.line2);
-  if (!unit && line2) {
-    const fromLine2 = takeUnit(line2.split(" "));
-    unit = fromLine2.unit || line2.replace(/\s+/g, "");
+/**
+ * The street line in USPS form and its unit, as matching sees them ("12 Heron
+ * Lane Apt 3" → street "12 HERON LN", unit "APT 3"). Null without a street.
+ * Also used to read a street address typed into the CRM's search box.
+ */
+export function normalizeStreetLine(line1: string | null | undefined, line2?: string | null): { street: string; unit: string } | null {
+  const l1 = clean(line1);
+  if (!l1) return null;
+  let { rest, unit } = takeUnit(l1.split(" "));
+  const l2 = clean(line2);
+  if (!unit && l2) {
+    const fromLine2 = takeUnit(l2.split(" "));
+    unit = fromLine2.unit || l2.replace(/\s+/g, "");
   }
   let words = rest.map((w) => DIRECTION[w] ?? w);
   if (words[0] === "P" && words[1] === "O" && words[2] === "BOX") words = ["PO", "BOX", ...words.slice(3)];
@@ -101,7 +105,14 @@ export function normalizeAddress(a: PostalAddress | null | undefined): NormalAdd
   const at = last > 0 && Object.values(DIRECTION).includes(words[last]!) ? last - 1 : last;
   if (at > 0 && SUFFIX[words[at]!]) words[at] = SUFFIX[words[at]!]!;
   const street = words.join(" ");
-  if (!street) return null;
+  return street ? { street, unit } : null;
+}
+
+export function normalizeAddress(a: PostalAddress | null | undefined): NormalAddress | null {
+  if (!a) return null;
+  const line = normalizeStreetLine(a.line1, a.line2);
+  if (!line) return null;
+  const { street, unit } = line;
   const zip = (a.zip ?? "").replace(/\D/g, "").slice(0, 5);
   const stateRaw = clean(a.state);
   const state = STATES[stateRaw] ?? (stateRaw.length === 2 ? stateRaw : "");

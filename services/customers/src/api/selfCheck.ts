@@ -1,10 +1,17 @@
 import { PREVIEW_VIEWS } from "@dash/shared";
 import type { Logger } from "../log.js";
+import { parseSearch, type ParsedSearch } from "../match/search.js";
 import type { AccessListStore } from "./access.js";
-import type { AdminStore, PreviewStore } from "./store.js";
+import type { AdminStore, CrmStore, PreviewStore } from "./store.js";
 
-/** Tables every preview query reads; the build writes them all. */
-export const PREVIEW_TABLES = ["source_records", "people", "households", "household_members", "match_links", "match_stats", "match_guards"];
+/** Tables every preview, search and page query reads; the build writes them all. */
+export const PREVIEW_TABLES = [
+  "source_records", "people", "households", "household_members", "match_links", "match_stats", "match_guards",
+  "search_keys", "person_activity", "household_activity",
+];
+
+/** One made-up search of each kind (and both name forms), so every search query runs on the real tables. */
+const PROBE_SEARCHES = ["probe@example.com", "202-555-0199", "20837", "1 Example St", "1 Example St Apt 1", "Probe Selfcheck", "Selfcheck"];
 
 /**
  * Deploy self-check of customers-api (the api-selfcheck step, run as the
@@ -16,13 +23,14 @@ export const PREVIEW_TABLES = ["source_records", "people", "households", "househ
 export async function apiSelfCheck(
   deps: {
     preview: PreviewStore & { missingTables?(names: string[]): Promise<string[]> };
+    crm: CrmStore;
     admin: AdminStore;
     scratch: AdminStore & { dropScratch(): Promise<void> };
     access: AccessListStore;
   },
   log: Logger,
 ): Promise<boolean> {
-  const { preview, admin, scratch, access } = deps;
+  const { preview, crm, admin, scratch, access } = deps;
   let personId: string | null = null;
   let householdId: string | null = null;
   const checks: Array<[string, () => Promise<boolean>]> = [
@@ -55,6 +63,42 @@ export async function apiSelfCheck(
     ["household_query", async () => {
       const d = await preview.household(householdId ?? "h_0000000000000000");
       return householdId ? d !== null && d.members.length > 0 : d === null;
+    }],
+    // Viewers' queries (PR 7).
+    ...PROBE_SEARCHES.map((q, i): [string, () => Promise<boolean>] => [`search_${i + 1}`, async () => {
+      const p = parseSearch(q);
+      if (!p.ok) return false;
+      const out = await crm.search(p.search, 3);
+      log.info("api selfcheck search", { kind: p.search.kind, total: out.total, listed: out.people.length });
+      return out.people.length <= 3 && out.total >= out.people.length && out.people.every((x) => Array.isArray(x.households));
+    }]),
+    ["search_finds_known_person", async () => {
+      // The largest person, found again by their own email and by name. The
+      // values stay in memory; only pass/fail is logged.
+      if (!personId) return true;
+      const d = await preview.person(personId);
+      if (!d) return false;
+      const tries: ParsedSearch[] = [];
+      const email = d.person.emails[0] ? parseSearch(d.person.emails[0]) : null;
+      if (email?.ok) tries.push(email.search);
+      const name = d.person.firstName && d.person.lastName ? parseSearch(`${d.person.firstName} ${d.person.lastName}`) : null;
+      if (name?.ok) tries.push(name.search);
+      let found = 0;
+      for (const t of tries) if ((await crm.search(t, 50)).people.some((x) => x.personId === personId)) found++;
+      log.info("api selfcheck known person", { searches: tries.length, found });
+      return found === tries.length;
+    }],
+    ["person_page_query", async () => {
+      const d = await crm.personPage(personId ?? "p_0000000000000000");
+      if (!personId) return d === null;
+      log.info("api selfcheck person page", { households: d?.households.length ?? -1, activityRows: d?.activity.length ?? -1 });
+      return d !== null && d.person.personId === personId && (d.person.kind !== "camper" || (d.person.emails.length === 0 && d.person.phones.length === 0));
+    }],
+    ["household_page_query", async () => {
+      const d = await crm.householdPage(householdId ?? "h_0000000000000000");
+      if (!householdId) return d === null;
+      log.info("api selfcheck household page", { members: d?.members.length ?? -1, activityRows: d?.activity.length ?? -1, seasons: d?.household.firstSeason != null });
+      return d !== null && d.members.length > 0 && d.members.filter((m) => m.role === "camper").every((m) => m.emails.length === 0 && m.phones.length === 0);
     }],
     ["access_log_round_trip", async () => {
       await scratch.ensureTables();

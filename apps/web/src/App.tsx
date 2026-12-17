@@ -7,6 +7,7 @@ import { BusinessLinePage } from "./pages/BusinessLinePage";
 import { CrmLayout } from "./components/CrmLayout";
 import { ChooseMode } from "./pages/ChooseMode";
 import { AccessPage, AdminOnlyCrm, CustomersHome, HouseholdPage, PersonPage, PreviewListPage } from "./pages/Customers";
+import { CrmHouseholdPage, CrmPersonPage, SearchPage } from "./pages/Crm";
 import { useCustomersMe } from "./lib/customers";
 import { takeJustSignedIn } from "./lib/mode";
 import { useEffect } from "react";
@@ -76,10 +77,13 @@ function Gate() {
       </Route>
       <Route path="start" element={<ChooseMode />} />
       <Route path="crm" element={<CrmLayout />}>
-        <Route index element={<AdminOnlyCrm><CustomersHome /></AdminOnlyCrm>} />
+        <Route index element={<SearchPage />} />
+        <Route path="person/:id" element={<CrmPersonPage />} />
+        <Route path="household/:id" element={<CrmHouseholdPage />} />
+        <Route path="preview" element={<AdminOnlyCrm><CustomersHome /></AdminOnlyCrm>} />
+        <Route path="preview/person/:id" element={<AdminOnlyCrm><PersonPage /></AdminOnlyCrm>} />
+        <Route path="preview/household/:id" element={<AdminOnlyCrm><HouseholdPage /></AdminOnlyCrm>} />
         <Route path="preview/:view" element={<AdminOnlyCrm><PreviewListPage /></AdminOnlyCrm>} />
-        <Route path="person/:id" element={<AdminOnlyCrm><PersonPage /></AdminOnlyCrm>} />
-        <Route path="household/:id" element={<AdminOnlyCrm><HouseholdPage /></AdminOnlyCrm>} />
         <Route path="access" element={<AdminOnlyCrm><AccessPage /></AdminOnlyCrm>} />
         <Route path="*" element={<Navigate to="/crm" replace />} />
       </Route>

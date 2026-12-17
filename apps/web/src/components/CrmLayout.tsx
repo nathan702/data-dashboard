@@ -17,11 +17,12 @@ export function CrmLayout() {
       <header className="topbar">
         <div className="brand">CRM</div>
         <nav className="nav" aria-label="CRM">
+          <NavLink to="/crm" end>
+            Search
+          </NavLink>
           {admin && (
             <>
-              <NavLink to="/crm" end>
-                Match preview
-              </NavLink>
+              <NavLink to="/crm/preview">Match preview</NavLink>
               <NavLink to="/crm/access">Access</NavLink>
             </>
           )}
