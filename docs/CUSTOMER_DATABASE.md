@@ -49,7 +49,7 @@ allows it, they use their own credentials.
 | **Square** | Customer directory: given and family name, email, phone, address, and an `email_unsubscribed` preference. Orders and payments carry a `customer_id` when a customer is attached | Customers API (`ListCustomers` / `SearchCustomers`), linked to orders by `customer_id` | A **new Square application** with its own production access token, in a new secret. Square personal access tokens can't be limited to one permission, so this token is as powerful as the existing one; the gain is that only the new account can read it. (An OAuth app limited to `CUSTOMERS_READ` + `ORDERS_READ` is possible but much more work) | Most Farm Store and concession sales have no customer attached (cash, a card with no receipt email), so Square adds fewer people than its sales numbers suggest |
 | **Shopify** | Customers: first and last name, email, phone, default address, email and SMS marketing consent. Orders point to a customer | Admin GraphQL `customers` query, plus each order's customer id | A **second Dev Dashboard app** ("Customer database") with `read_customers` and `read_orders` (+ `read_all_orders` for full history), and **protected customer data access** at Level 2 (name, email, phone, address), declared in the app's settings. The existing dashboard app keeps its current scopes | Guest checkouts still have a customer record with the email. Full order history needs Shopify's `read_all_orders` approval again for the new app |
 | **HubSpot** | Contacts: name, email, phone, address, linked to deals. Subscription status via the communication preferences API | CRM contacts API, plus deal-to-contact associations | A **second service key** with `crm.objects.contacts.read` (+ `communication_preferences.read` if HubSpot's opt-outs should count too). The existing key stays deals-only | Most deal contacts are teachers and school staff (Education Programs, CHAPs group bookings), not families: kept as people of type "organization contact", outside households, unless chosen on purpose |
-| **HubSpot waivers** | Waiver signers (and, depending on the form, participants and emergency contacts) | **To confirm: where waivers live in HubSpot** — a form whose submissions create contacts, a custom object, or contact properties. Then the matching API | Forms: `forms` (submissions). Custom object: `crm.objects.custom.read` (+ `crm.schemas.custom.read`). Contact properties: covered by `crm.objects.contacts.read` | Waivers often ask for medical, allergy and emergency-contact details: only name, email, phone, address, signed date, which waiver and the participant's name and age are kept; every other answer is dropped (allow-list). Emergency contacts aren't imported unless decided |
+| **HubSpot waivers** | Waiver contacts, brought into HubSpot from elsewhere and kept **only as contacts**: identified by contact properties, associated with programs and companies, and with their parents through **association labels** | CRM contacts API filtered by the waiver properties; associations API (v4) for the labelled parent links and the program / company links. The parent labels give households directly (participant ↔ parent) | Covered by the same second key: `crm.objects.contacts.read` and `crm.objects.companies.read`, plus `crm.objects.custom.read` and `crm.schemas.custom.read` if "programs" is a custom object. Which properties mark a waiver contact, which properties are kept and which labels mean "parent" are chosen on Settings, from HubSpot's own lists | Waiver properties may include medical, allergy and emergency-contact answers: only allow-listed properties are kept (name, email, phone, address, date signed, which waiver, participant age), everything else is dropped. Emergency contacts aren't imported unless decided |
 | **Emma** (email tool) | Members: email, name fields, status (active / opted out / error), groups; mailings with opens and clicks | Emma API: account id plus public and private API keys | New secrets `emma-account-id`, `emma-public-key`, `emma-private-key`, readable only by the sync account. Read access first; write (add members to a group) only in Phase 5 | **To check before Phase 5:** that the API (now under Marigold) still offers these endpoints, and how a bulk import treats addresses that already opted out. Built behind an "email tool" interface so it can be swapped for another tool |
 
 **One finding about today's setup:** `infra/setup.sh` gives
@@ -138,8 +138,8 @@ they're kept in their own table (`customers_admin.notes`) with BigQuery's
 
 **Financial aid:** per household and season, from Campminder's Financial
 report: whether aid was given and the amount (the aid/discount lines already
-imported, identified by their financial category or line item, chosen on
-Settings). Not the application, documents or reasons.
+imported; which financial categories or line items count as aid is chosen
+later on Settings). Not the application, documents or reasons.
 
 **Campaigns:** each mailing (from the email tool, or a campaign entered by
 hand for other channels): who it was sent to, frozen on the send date, and per
@@ -366,3 +366,124 @@ maintain. The boundary that matters is **who can read the data** (separate
 datasets and accounts), not where the code is. Revisit when the intranet
 (item 16) gives each app its own Firebase project: the Customers screens
 could move to `customers.tools.calleva.org` then.
+
+## 11. Build plan by session and pull request
+
+Each **session** is one Claude Code session, sized to fit its work; each
+starts by reading this file, `PLAN.md` and `SETUP.md`. Each **PR** is merged
+only on your "merge" with CI green, deploys, and passes the deploy
+self-check, including new probes for every new BigQuery query. ⏸ marks a
+point where work stops for you.
+
+Matching runs in TypeScript in the build job (in memory: tens of thousands of
+records), so the rules are tested with the demo data rather than only by the
+self-check. BigQuery stores the results and serves lookups and audiences.
+
+### Session 1 — foundations (Phase 1)
+
+**PR 1 · Infrastructure.** `infra/setup.sh`: datasets `raw_contacts`,
+`customers`, `customers_admin` (2-day time travel on `raw_contacts`); service
+accounts `customers-ingest`, `customers-build`, `customers-api`,
+`customers-sync` with the grants in 3.2; `dashboard-connectors` changed from
+project-wide secret access to the secrets it uses; empty secrets for the new
+sources. No app code.
+- *You, after merge:* run `bash infra/setup.sh` in Cloud Shell (the deployer
+  account can't create datasets or accounts), then check Data status shows
+  every source syncing.
+
+**PR 2 · Customers service skeleton.** `services/customers` with the
+normalizing library (emails, phones, addresses with units, names and
+nicknames), the removal filter, the log-leak test, made-up demo people, and
+the `customers-job` Cloud Run job in `deploy.sh` (not scheduled yet).
+
+### Session 2 — contact ingestion (Phase 1)
+
+**PR 3 · Campminder contacts.** Reads the new contacts sheet into
+`raw_contacts.campminder` (latest copy only); birth date turned into age and
+birth year on import.
+- *You, before merge:* the new Campminder report and sheet (columns in
+  section 2), shared with `customers-ingest` as Viewer; I add its id to
+  `infra/config.sh`.
+
+**PR 4 · FareHarbor contacts.** Booking contact blocks into
+`raw_contacts.fareharbor`, keyed by booking id.
+- *You:* two `gcloud secrets add-iam-policy-binding` commands per company
+  (given in the PR) so `customers-ingest` can read the FareHarbor keys.
+
+### Session 3 — matching and preview (Phase 1)
+
+**PR 5 · Matching build.** Source records → people → households with the
+rules and guards in section 4; writes `customers.source_records`, `people`,
+`households`, `household_members`, `match_links` (which rule linked what) and
+preview statistics. Scheduled after each ingestion run.
+
+**PR 6 · Customers API and match preview.** The `customers-api` service,
+the `/customers-api` route on data.calleva.org, the access list
+(`config/customerAccess`) and an admin-only **Match preview** page.
+- ⏸ *You:* review the preview. If it shows the need, Session 4 adds
+  always/never merge rules first. Then "turn it on".
+
+### Session 4 — lookup (Phase 2)
+
+**PR 7 · Search and people / household pages** for viewers: search by
+name, email, phone, address or ZIP; household page with contacts, people,
+activity by season from the marts; access log.
+
+**PR 8 · Notes, tags, financial aid, removal.** Sensitive access level;
+notes (with 30-day previous versions); admin-managed tag list; financial aid
+with its Settings list; Remove (and undo) for admins.
+
+**PR 9 · Always/never merge rules** (only if the preview showed the need).
+
+### Session 5 — HubSpot (Phase 3)
+
+**PR 10 · HubSpot contacts and waivers.** Deal contacts as organization
+contacts; waiver contacts by their properties; parent association labels as
+household links; companies and programs. Settings: which properties mark a
+waiver contact, which are kept, which labels mean parent. Own preview
+before it joins.
+- *You:* a second HubSpot service key with the scopes in section 2, stored
+  with the `gcloud` command in the PR.
+
+### Session 6 — Shopify and Square (Phase 3)
+
+**PR 11 · Shopify customers.** *You:* the second Dev Dashboard app, its
+protected-customer-data declaration, and its secrets.
+
+**PR 12 · Square customers.** *You:* the new Square application and its
+token.
+
+### Session 7 — filters, statuses, audiences (Phase 4)
+
+**PR 13 · Field catalog and filter builder** (AND / OR / NOT, relative
+seasons) with live counts.
+
+**PR 14 · Statuses** as ordered rules on Settings, with the prototype's
+nine as editable starters.
+
+**PR 15 · Saved audiences**, private or shared.
+
+### Session 8 — email tool and campaigns (Phase 5)
+
+**PR 16 · Email-tool interface and Emma (read only).** Members and status,
+mailings, per-person sends, opens, clicks, bounces and unsubscribes; email
+status on people pages and as filters.
+- *You:* the three Emma secrets.
+
+**PR 17 · Campaigns.** Mailings from Emma plus campaigns entered by hand
+for other channels; audience frozen on the send date; registrations and
+orders matched back.
+
+### Session 9 — email sync (Phase 5)
+
+**PR 18 · Sync dry run.** Per audience: would add / update / skip, with
+reasons; the never-re-add checks.
+- ⏸ *You:* check a dry run.
+
+**PR 19 · Live sync** to Emma groups with the per-run ceiling and the
+after-run check that alerts admins.
+
+### Later (each needs its own OK)
+
+Suggested next actions (rules), Gazebo/Hubstop.
+
