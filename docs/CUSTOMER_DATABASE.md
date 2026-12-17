@@ -390,10 +390,11 @@ sources. No app code.
   account can't create datasets or accounts), then check Data status shows
   every source syncing.
 
-**PR 2 · Customers service skeleton.** `services/customers` with the
+**PR 2 · Customers service skeleton** (built). `services/customers` with the
 normalizing library (emails, phones, addresses with units, names and
-nicknames), the removal filter, the log-leak test, made-up demo people, and
-the `customers-job` Cloud Run job in `deploy.sh` (not scheduled yet).
+nicknames), the removal filter, the logger that refuses anything but counts
+and labels, the log-leak test, and made-up demo people. The `customers-job`
+Cloud Run job is deployed from PR 3, when it first has work to do.
 
 ### Session 2 — contact ingestion (Phase 1)
 

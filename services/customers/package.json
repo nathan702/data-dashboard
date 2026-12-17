@@ -1,0 +1,12 @@
+{
+  "name": "@dash/customers",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Customer database: contact ingestion, matching and email sync (docs/CUSTOMER_DATABASE.md)",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}
