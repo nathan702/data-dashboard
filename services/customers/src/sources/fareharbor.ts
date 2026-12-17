@@ -90,6 +90,8 @@ interface Counts {
   withPhone: number;
   withName: number;
   removed: number;
+  /** Companies whose read failed this run (the others still ran). */
+  companiesFailed: number;
 }
 
 export class FareharborContacts {
@@ -151,6 +153,8 @@ export class FareharborContacts {
           headers: { Authorization: `Bearer ${token}` },
           fetchImpl: this.cfg.fetchImpl,
           sleep: this.cfg.sleep,
+          // FareHarbor sometimes times out (504) for a while: about 2.5 minutes of retries.
+          maxRetries: 8,
         });
         return res.data ?? [];
       } catch (err) {
@@ -164,9 +168,17 @@ export class FareharborContacts {
    * Bookings created from `since` on, oldest first, written in batches of
    * FLUSH_AT contacts; `cursorKey` keeps the newest creation time written.
    * Returns whether it got to the end.
+   *
+   * Keyset paging: each page asks for bookings created after the last one
+   * read, so FareHarbor never has to skip thousands of rows (deep offsets
+   * timed out with HTTP 504). Each new start is a second early, in case
+   * created_after is exclusive or coarse; bookings already read are skipped.
+   * Offset is used only when a whole page shares one creation time.
    */
   private async walk(company: string, since: string, cursorKey: string, filter: RemovalFilter, counts: Counts): Promise<boolean> {
-    const after = new Date(Date.parse(since) - OVERLAP_MS).toISOString();
+    let after = Date.parse(since) - OVERLAP_MS;
+    let offset = 0;
+    const seen = new Set<string>();
     let batch: ContactRecord[] = [];
     let newest: string | null = null;
     // Write what's held, then move the cursor, so a cut-off run re-reads at most one batch.
@@ -176,33 +188,49 @@ export class FareharborContacts {
       batch = [];
       newest = null;
     };
-    for (let offset = 0; ; offset += PAGE) {
-      if (this.outOfTime()) {
-        await flush();
-        return false;
+    try {
+      for (;;) {
+        if (this.outOfTime()) {
+          await flush();
+          return false;
+        }
+        const rows = await this.page(company, { created_after: new Date(after).toISOString(), sort_by: "created_at", sort_order: "asc", limit: PAGE, offset });
+        const fresh = rows.filter((r) => {
+          const id = str(r.uuid) ?? JSON.stringify(r);
+          if (seen.has(id)) return false;
+          seen.add(id);
+          return true;
+        });
+        counts.bookings += fresh.length;
+        const records = fresh.map((r) => contactFromBooking(r, company)).filter((r): r is ContactRecord => r !== null);
+        const { kept, dropped } = filter.apply(records);
+        counts.removed += dropped;
+        counts.contacts += kept.length;
+        counts.withEmail += kept.filter((r) => r.emails.length).length;
+        counts.withPhone += kept.filter((r) => r.phones.length).length;
+        counts.withName += kept.filter((r) => r.lastName).length;
+        batch.push(...kept);
+        const last = rows.map((r) => str(r.created_at)).filter((t): t is string => !!t && Number.isFinite(Date.parse(t))).pop();
+        if (last) newest = new Date(Date.parse(last)).toISOString();
+        if (rows.length < PAGE) {
+          await flush();
+          return true;
+        }
+        if (batch.length >= FLUSH_AT) await flush();
+        const next = last ? Date.parse(last) - 1000 : after;
+        if (next > after) {
+          after = next;
+          offset = 0;
+        } else offset += PAGE;
       }
-      const rows = await this.page(company, { created_after: after, sort_by: "created_at", sort_order: "asc", limit: PAGE, offset });
-      counts.bookings += rows.length;
-      const records = rows.map((r) => contactFromBooking(r, company)).filter((r): r is ContactRecord => r !== null);
-      const { kept, dropped } = filter.apply(records);
-      counts.removed += dropped;
-      counts.contacts += kept.length;
-      counts.withEmail += kept.filter((r) => r.emails.length).length;
-      counts.withPhone += kept.filter((r) => r.phones.length).length;
-      counts.withName += kept.filter((r) => r.lastName).length;
-      batch.push(...kept);
-      const last = rows.map((r) => str(r.created_at)).filter((t): t is string => !!t && Number.isFinite(Date.parse(t))).pop();
-      if (last) newest = new Date(Date.parse(last)).toISOString();
-      if (rows.length < PAGE) {
-        await flush();
-        return true;
-      }
-      if (batch.length >= FLUSH_AT) await flush();
+    } catch (err) {
+      await flush(); // keep what was read before the failure
+      throw err;
     }
   }
 
   async run(): Promise<{ status: "ok" | "not_connected" | "partial"; counts: Counts }> {
-    const counts: Counts = { bookings: 0, contacts: 0, withEmail: 0, withPhone: 0, withName: 0, removed: 0 };
+    const counts: Counts = { bookings: 0, contacts: 0, withEmail: 0, withPhone: 0, withName: 0, removed: 0, companiesFailed: 0 };
     const companies = await this.companies();
     if (companies.length === 0) return { status: "not_connected", counts };
     const store = this.cfg.store;
@@ -213,35 +241,45 @@ export class FareharborContacts {
     const start = this.cfg.historyStart ?? "2019-01-01T00:00:00.000Z";
     let finished = true;
     let connected = 0;
+    let lastError: unknown;
     for (const company of companies) {
       if (!(await this.token(company))) {
         this.cfg.log.warn("fareharbor company not connected", { source: "fareharbor" });
         continue;
       }
       connected++;
-      // 1. New bookings since the last run (everything on the first run).
-      const newKey = `fareharbor:new:${company}`;
-      const doneKey = `fareharbor:full_done:${company}`;
-      const posKey = `fareharbor:full_pos:${company}`;
-      const since = await store.getCursor(newKey);
-      const newDone = await this.walk(company, since ?? start, newKey, filter, counts);
-      finished = newDone && finished;
-      // A first run that read everything counts as this week's full read; a
-      // company with no bookings yet starts next time from now, not from 2019.
-      if (since === null && newDone) {
-        await store.setCursor(doneKey, new Date(now).toISOString());
-        if ((await store.getCursor(newKey)) === null) await store.setCursor(newKey, new Date(now).toISOString());
-      }
-      // 2. Weekly: every booking again, for contact details edited since.
-      const lastFull = await store.getCursor(doneKey);
-      const pos = await store.getCursor(posKey);
-      if (!this.outOfTime() && (pos || !lastFull || now - Date.parse(lastFull) >= WEEK_MS)) {
-        if (await this.walk(company, pos || start, posKey, filter, counts)) {
-          await store.setCursor(posKey, "");
+      try {
+        // 1. New bookings since the last run (everything on the first run).
+        const newKey = `fareharbor:new:${company}`;
+        const doneKey = `fareharbor:full_done:${company}`;
+        const posKey = `fareharbor:full_pos:${company}`;
+        const since = await store.getCursor(newKey);
+        const newDone = await this.walk(company, since ?? start, newKey, filter, counts);
+        finished = newDone && finished;
+        // A first run that read everything counts as this week's full read; a
+        // company with no bookings yet starts next time from now, not from 2019.
+        if (since === null && newDone) {
           await store.setCursor(doneKey, new Date(now).toISOString());
-        } else finished = false;
+          if ((await store.getCursor(newKey)) === null) await store.setCursor(newKey, new Date(now).toISOString());
+        }
+        // 2. Weekly: every booking again, for contact details edited since.
+        const lastFull = await store.getCursor(doneKey);
+        const pos = await store.getCursor(posKey);
+        if (!this.outOfTime() && (pos || !lastFull || now - Date.parse(lastFull) >= WEEK_MS)) {
+          if (await this.walk(company, pos || start, posKey, filter, counts)) {
+            await store.setCursor(posKey, "");
+            await store.setCursor(doneKey, new Date(now).toISOString());
+          } else finished = false;
+        }
+      } catch (err) {
+        // One company's trouble (FareHarbor timing out, say) doesn't stop the others.
+        this.cfg.log.error("fareharbor company failed", err, { source: "fareharbor" });
+        counts.companiesFailed++;
+        finished = false;
+        lastError = err;
       }
     }
+    if (connected > 0 && counts.companiesFailed === connected) throw lastError;
     // People removed since their rows were stored.
     if (removals.length) {
       const removedIds = (await store.all("fareharbor")).filter((r) => filter.isRemoved(r)).map((r) => r.sourceId);

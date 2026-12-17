@@ -129,9 +129,63 @@ describe("FareHarbor contacts run", () => {
     );
     const res = await reader(store, fakeApi({ calleva: big })).run();
     expect(res.status).toBe("ok");
-    expect(writes).toEqual([5000, 1200]); // 62 pages, 2 writes
+    expect(writes).toHaveLength(2); // 63 pages, 2 writes
+    expect(writes[0]).toBeGreaterThanOrEqual(5000);
+    expect(writes[0]! + writes[1]!).toBe(6200);
     expect(await store.all("fareharbor")).toHaveLength(6200);
     expect(await store.getCursor("fareharbor:new:calleva")).toBe(big[6199]!.created_at);
+  });
+
+  it("pages by creation time, never by deep offsets, and counts each booking once", async () => {
+    const store = new MemoryContactStore();
+    const api = fakeApi({ calleva: many });
+    const res = await reader(store, api).run();
+    const pages = api.calls.filter((u) => u.pathname.endsWith("/bookings/"));
+    expect(pages.every((u) => u.searchParams.get("offset") === "0")).toBe(true);
+    expect(res.counts.bookings).toBe(230);
+  });
+
+  it("uses offset only when a whole page shares one creation time", async () => {
+    const store = new MemoryContactStore();
+    const same = Array.from({ length: 250 }, (_, i) => booking(`s${i}`, "2025-03-01T10:00:00Z", { name: `Guest Number${i}`, email: `s${i}@example.com` }));
+    const api = fakeApi({ calleva: same });
+    const res = await reader(store, api).run();
+    expect(res.status).toBe("ok");
+    expect(await store.all("fareharbor")).toHaveLength(250);
+    // The second "0" re-asks from just before that time; it finds nothing new, so offset takes over.
+    const offsets = api.calls.filter((u) => u.pathname.endsWith("/bookings/") && u.searchParams.get("company_shortname") === "calleva").map((u) => u.searchParams.get("offset"));
+    expect(offsets).toEqual(["0", "0", "100", "200"]);
+  });
+
+  it("one company timing out doesn't stop the others, and what it read is kept", async () => {
+    const store = new MemoryContactStore();
+    const api = fakeApi({ calleva: many, theriverschool: [booking("r1", "2025-05-01T00:00:00Z", { name: "Ada Okonkwo", email: "ada@example.org" })] });
+    let calleva = 0;
+    const flaky = (async (input: string | URL) => {
+      const url = new URL(String(input));
+      if (url.searchParams.get("company_shortname") === "calleva" && url.pathname.endsWith("/bookings/") && ++calleva > 1) return new Response("", { status: 504 });
+      return api.fetchImpl(input);
+    }) as typeof fetch;
+    const lines: string[] = [];
+    const res = await new FareharborContacts({
+      secrets: new MemorySecrets(SECRETS), store, log: makeLogger((l) => lines.push(l)), pseudonymizationKey: KEY,
+      fetchImpl: flaky, sleep: async () => {}, now: () => new Date("2026-12-17T12:00:00Z"),
+    }).run();
+    expect(res.status).toBe("partial");
+    expect(res.counts.companiesFailed).toBe(1);
+    const ids = (await store.all("fareharbor")).map((r) => r.sourceId);
+    expect(ids).toContain("theriverschool:r1");
+    expect(ids.filter((id) => id.startsWith("calleva:"))).toHaveLength(100); // first page kept
+    expect(await store.getCursor("fareharbor:new:calleva")).toBe(many[99]!.created_at);
+    expect(lines.join("\n")).toMatch(/fareharbor company failed.*HTTP 504/);
+  });
+
+  it("fails the run when every company fails", async () => {
+    const store = new MemoryContactStore();
+    const down = (async (input: string | URL) =>
+      String(input).includes("/bookings/") ? new Response("", { status: 504 }) : new Response(JSON.stringify({ token: "t" }), { status: 200 })) as typeof fetch;
+    const r = new FareharborContacts({ secrets: new MemorySecrets(SECRETS), store, log: makeLogger(() => {}), pseudonymizationKey: KEY, fetchImpl: down, sleep: async () => {} });
+    await expect(r.run()).rejects.toThrow(/504/);
   });
 
   it("a run that's out of time writes nothing half-done and says partial", async () => {

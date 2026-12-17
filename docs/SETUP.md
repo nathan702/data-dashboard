@@ -279,7 +279,11 @@ One run at a time: a run that starts while another is still going (say, one
 started by hand during the long first read) logs `ingest skipped` /
 `already_running` and stops cleanly. Contacts are written in batches of 5,000,
 because BigQuery allows only about 5 changes to one table every 10 seconds; a
-rate-limit error is waited out and tried again. A run cut off at its 20-minute
+rate-limit error is waited out and tried again. Bookings are paged by creation time
+(each page asks for bookings after the last one read), not by large offsets,
+which FareHarbor answered with timeouts (HTTP 504); a timeout is retried for
+about 2.5 minutes. One company failing doesn't stop the others (logged as
+`fareharbor company failed`, counted in `companiesFailed`). A run cut off at its 20-minute
 limit logs status `partial` and the next run carries on.
 
 **New connector secrets** (for example a second FareHarbor company's keys)
