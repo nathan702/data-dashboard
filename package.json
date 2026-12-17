@@ -8,6 +8,7 @@
     "packages/shared",
     "services/api",
     "services/connectors",
+    "services/customers",
     "apps/web"
   ],
   "scripts": {
