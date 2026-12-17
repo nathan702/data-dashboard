@@ -7,6 +7,12 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "start": "node dist/job.js"
+  },
+  "main": "dist/job.js",
+  "dependencies": {
+    "@google-cloud/bigquery": "^9.1.0",
+    "google-auth-library": "^10.0.0"
   }
 }

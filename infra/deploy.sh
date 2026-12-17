@@ -18,7 +18,7 @@ echo "==> Building images ($TAG)"
 if [ "${DEPLOY_BUILDER:-cloudbuild}" = "docker" ]; then
   # GitHub Actions builds locally and pushes to Artifact Registry.
   gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
-  for img in api connectors transform; do
+  for img in api connectors transform customers; do
     docker build -q -f "services/$img/Dockerfile" -t "$REPO/$img:$TAG" .
     docker push -q "$REPO/$img:$TAG"
   done
@@ -97,6 +97,29 @@ gcloud scheduler jobs "$SCHED_CMD" http dashboard-digest --location="$REGION" \
   --schedule="5 * * * *" --time-zone="America/New_York" \
   --uri="$DIGEST_URI" --http-method=POST --oauth-service-account-email="$SCHED_SA"
 
+echo "==> Customer database: contact ingestion (Cloud Run job, hourly; docs/CUSTOMER_DATABASE.md)"
+# Runs as customers-ingest, which can write only raw_contacts (setup.sh). Each
+# deploy runs its self-check: every BigQuery query ingestion uses, on a
+# scratch table with one made-up row.
+CUST_INGEST_SA="customers-ingest@$PROJECT_ID.iam.gserviceaccount.com"
+CUSTOMERS_OK=1
+if gcloud iam service-accounts describe "$CUST_INGEST_SA" >/dev/null 2>&1; then
+  gcloud run jobs deploy customers-ingest --image="$REPO/customers:$TAG" --region="$REGION" \
+    --service-account="$CUST_INGEST_SA" --task-timeout=1800 --max-retries=0 --memory=1Gi \
+    --command=node --args=services/customers/dist/job.js,ingest --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,BQ_LOCATION=$BQ_LOCATION"
+  gcloud run jobs add-iam-policy-binding customers-ingest --region="$REGION" \
+    --member="serviceAccount:$SCHED_SA" --role=roles/run.invoker >/dev/null
+  INGEST_URI="https://run.googleapis.com/v2/projects/$PROJECT_ID/locations/$REGION/jobs/customers-ingest:run"
+  if gcloud scheduler jobs describe customers-ingest --location="$REGION" >/dev/null 2>&1; then SCHED_CMD=update; else SCHED_CMD=create; fi
+  gcloud scheduler jobs "$SCHED_CMD" http customers-ingest --location="$REGION" \
+    --schedule="50 * * * *" --time-zone="America/New_York" \
+    --uri="$INGEST_URI" --http-method=POST --oauth-service-account-email="$SCHED_SA"
+  gcloud run jobs execute customers-ingest --region="$REGION" --args=services/customers/dist/job.js,selfcheck --wait >/dev/null 2>&1 || CUSTOMERS_OK=0
+else
+  echo "   skipped: run infra/setup.sh first (no customers-ingest account yet)"
+  CUSTOMERS_OK=skipped
+fi
+
 echo "==> Web app"
 npm ci
 npm run build -w packages/shared
@@ -108,6 +131,12 @@ API_URL=$(gcloud run services describe dashboard-api --region="$REGION" --format
 FAILED=0
 if [ "$TRANSFORM_OK" != 1 ]; then
   echo "   FAILED: the SQL transform run failed. Logs: Cloud Run → Jobs → dashboard-transform → Logs"
+  FAILED=1
+fi
+if [ "$CUSTOMERS_OK" = 1 ]; then
+  echo "   ok    customer database: ingestion queries run (raw_contacts)"
+elif [ "$CUSTOMERS_OK" = 0 ]; then
+  echo "   FAIL  customer database: ingestion queries — Logs: Cloud Run → Jobs → customers-ingest → the selfcheck execution"
   FAILED=1
 fi
 CHECK=$(curl -sS --max-time 180 "$API_URL/healthz/deep" || echo '{"ok":false,"checks":[{"name":"reach API","ok":false}]}')

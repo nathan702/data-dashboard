@@ -1,0 +1,230 @@
+import { HttpError, requestJson } from "../http.js";
+import type { Logger } from "../log.js";
+import { splitFullName } from "../normalize/name.js";
+import { RemovalFilter } from "../removal.js";
+import type { SecretStore } from "../secrets.js";
+import type { ContactStore } from "../store.js";
+import type { ContactRecord } from "../types.js";
+
+/**
+ * FareHarbor booking contacts → raw_contacts.fareharbor, one row per booking
+ * (source id "company:uuid"), so the build can join a person to the
+ * dashboard's bookings by booking id.
+ *
+ * Kept from each booking's contact block: name (one field, split as a best
+ * guess), email, phone and the "subscribe to email updates" box. Never read:
+ * custom-field answers, notes, participants, vouchers or payment details.
+ *
+ * The same API keys and paths as the dashboard's FareHarbor connector. New
+ * bookings every run (by creation time); all bookings again once a week to
+ * pick up edited contact details, resuming where a run stopped.
+ */
+export const COMPANIES_SECRET = "fareharbor-companies";
+const clientIdSecret = (c: string) => `fareharbor-${c}-client-id`;
+const clientSecretSecret = (c: string) => `fareharbor-${c}-client-secret`;
+const SHORTNAME = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const PAGE = 100;
+const OVERLAP_MS = 10 * 60_000;
+const WEEK_MS = 7 * 86_400_000;
+const MIN_REQUEST_GAP_MS = 110;
+
+type Json = Record<string, unknown>;
+const obj = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
+const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
+
+/**
+ * A booking's contact block → a contact record, or null when there's nothing
+ * to identify anyone by. Field names are read forgivingly (the API docs need
+ * a login): name or first/last name; email; phone or normalized_phone.
+ */
+export function contactFromBooking(raw: unknown, company: string): ContactRecord | null {
+  const b = obj(raw);
+  const uuid = str(b.uuid);
+  if (!uuid) return null;
+  const c = obj(b.contact);
+  const split = splitFullName(str(c.name));
+  const firstName = str(c.first_name) ?? split.firstName;
+  const lastName = str(c.last_name) ?? split.lastName;
+  const email = str(c.email);
+  const phone = str(c.normalized_phone) ?? str(c.phone);
+  if (!email && !phone && !lastName) return null;
+  const subscribed = c.is_subscribed_for_email_updates;
+  return {
+    source: "fareharbor",
+    sourceId: `${company}:${uuid}`,
+    kind: "customer",
+    firstName,
+    lastName,
+    emails: email ? [email] : [],
+    phones: phone ? [phone] : [],
+    address: null,
+    emailConsent: typeof subscribed === "boolean" ? subscribed : null,
+  };
+}
+
+export interface FareharborContactsConfig {
+  secrets: SecretStore;
+  store: ContactStore;
+  log: Logger;
+  pseudonymizationKey: string;
+  baseUrl?: string;
+  tokenUrl?: string;
+  historyStart?: string;
+  /** Stop starting new pages after this long; the next run resumes. */
+  budgetMs?: number;
+  fetchImpl?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => Date;
+}
+
+interface Counts {
+  bookings: number;
+  contacts: number;
+  withEmail: number;
+  withPhone: number;
+  withName: number;
+  removed: number;
+}
+
+export class FareharborContacts {
+  private readonly base: string;
+  private readonly tokenUrl: string;
+  private readonly tokens = new Map<string, string>();
+  private lastRequest = 0;
+  private readonly started = Date.now();
+  constructor(private readonly cfg: FareharborContactsConfig) {
+    this.base = cfg.baseUrl ?? "https://api.fareharbor.com/v1";
+    this.tokenUrl = cfg.tokenUrl ?? "https://api.fareharbor.com/v1/authentication/token/";
+  }
+  private sleep(ms: number) {
+    return (this.cfg.sleep ?? ((t: number) => new Promise<void>((r) => setTimeout(r, t))))(ms);
+  }
+  private outOfTime() {
+    return Date.now() - this.started > (this.cfg.budgetMs ?? 20 * 60_000);
+  }
+  private async pace() {
+    const wait = this.lastRequest + MIN_REQUEST_GAP_MS - Date.now();
+    if (wait > 0) await this.sleep(wait);
+    this.lastRequest = Date.now();
+  }
+
+  async companies(): Promise<string[]> {
+    const raw = (await this.cfg.secrets.get(COMPANIES_SECRET)) ?? "";
+    return raw
+      .split(/[\s,]+/)
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => SHORTNAME.test(s));
+  }
+
+  private async token(company: string, fresh = false): Promise<string | null> {
+    if (!fresh && this.tokens.has(company)) return this.tokens.get(company)!;
+    const id = await this.cfg.secrets.get(clientIdSecret(company));
+    const secret = await this.cfg.secrets.get(clientSecretSecret(company));
+    if (!id || !secret) return null;
+    await this.pace();
+    const res = await requestJson<{ token?: string }>(this.tokenUrl, {
+      body: { client_id: id, client_secret: secret, organization: company },
+      fetchImpl: this.cfg.fetchImpl,
+      sleep: this.cfg.sleep,
+      maxRetries: 3,
+    });
+    if (!res.token) throw new Error("FareHarbor sign-in returned no token");
+    this.tokens.set(company, res.token);
+    return res.token;
+  }
+
+  private async page(company: string, params: Record<string, string | number>): Promise<Json[]> {
+    const qs = new URLSearchParams({ company_shortname: company });
+    for (const [k, v] of Object.entries(params)) qs.set(k, String(v));
+    for (let attempt = 0; ; attempt++) {
+      const token = await this.token(company, attempt > 0);
+      if (!token) throw new Error("FareHarbor keys missing");
+      await this.pace();
+      try {
+        const res = await requestJson<{ data?: Json[] }>(`${this.base}/bookings/?${qs}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          fetchImpl: this.cfg.fetchImpl,
+          sleep: this.cfg.sleep,
+        });
+        return res.data ?? [];
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 401 && attempt === 0) continue;
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * Bookings created from `since` on, oldest first, written page by page;
+   * `cursorKey` keeps the newest creation time reached. Returns whether it got to the end.
+   */
+  private async walk(company: string, since: string, cursorKey: string, filter: RemovalFilter, counts: Counts): Promise<boolean> {
+    const after = new Date(Date.parse(since) - OVERLAP_MS).toISOString();
+    for (let offset = 0; ; offset += PAGE) {
+      if (this.outOfTime()) return false;
+      const rows = await this.page(company, { created_after: after, sort_by: "created_at", sort_order: "asc", limit: PAGE, offset });
+      counts.bookings += rows.length;
+      const records = rows.map((r) => contactFromBooking(r, company)).filter((r): r is ContactRecord => r !== null);
+      const { kept, dropped } = filter.apply(records);
+      counts.removed += dropped;
+      counts.contacts += kept.length;
+      counts.withEmail += kept.filter((r) => r.emails.length).length;
+      counts.withPhone += kept.filter((r) => r.phones.length).length;
+      counts.withName += kept.filter((r) => r.lastName).length;
+      await this.cfg.store.upsert("fareharbor", kept);
+      const newest = rows.map((r) => str(r.created_at)).filter((t): t is string => !!t && Number.isFinite(Date.parse(t))).pop();
+      if (newest) await this.cfg.store.setCursor(cursorKey, new Date(Date.parse(newest)).toISOString());
+      if (rows.length < PAGE) return true;
+    }
+  }
+
+  async run(): Promise<{ status: "ok" | "not_connected" | "partial"; counts: Counts }> {
+    const counts: Counts = { bookings: 0, contacts: 0, withEmail: 0, withPhone: 0, withName: 0, removed: 0 };
+    const companies = await this.companies();
+    if (companies.length === 0) return { status: "not_connected", counts };
+    const store = this.cfg.store;
+    await store.ensureTables("fareharbor");
+    const removals = await store.removalHashes();
+    const filter = new RemovalFilter(removals, this.cfg.pseudonymizationKey);
+    const now = (this.cfg.now?.() ?? new Date()).getTime();
+    const start = this.cfg.historyStart ?? "2019-01-01T00:00:00.000Z";
+    let finished = true;
+    let connected = 0;
+    for (const company of companies) {
+      if (!(await this.token(company))) {
+        this.cfg.log.warn("fareharbor company not connected", { source: "fareharbor" });
+        continue;
+      }
+      connected++;
+      // 1. New bookings since the last run (everything on the first run).
+      const newKey = `fareharbor:new:${company}`;
+      const doneKey = `fareharbor:full_done:${company}`;
+      const posKey = `fareharbor:full_pos:${company}`;
+      const since = await store.getCursor(newKey);
+      const newDone = await this.walk(company, since ?? start, newKey, filter, counts);
+      finished = newDone && finished;
+      // A first run that read everything counts as this week's full read; a
+      // company with no bookings yet starts next time from now, not from 2019.
+      if (since === null && newDone) {
+        await store.setCursor(doneKey, new Date(now).toISOString());
+        if ((await store.getCursor(newKey)) === null) await store.setCursor(newKey, new Date(now).toISOString());
+      }
+      // 2. Weekly: every booking again, for contact details edited since.
+      const lastFull = await store.getCursor(doneKey);
+      const pos = await store.getCursor(posKey);
+      if (!this.outOfTime() && (pos || !lastFull || now - Date.parse(lastFull) >= WEEK_MS)) {
+        if (await this.walk(company, pos || start, posKey, filter, counts)) {
+          await store.setCursor(posKey, "");
+          await store.setCursor(doneKey, new Date(now).toISOString());
+        } else finished = false;
+      }
+    }
+    // People removed since their rows were stored.
+    if (removals.length) {
+      const removedIds = (await store.all("fareharbor")).filter((r) => filter.isRemoved(r)).map((r) => r.sourceId);
+      counts.removed += await store.deleteIds("fareharbor", removedIds);
+    }
+    if (connected === 0) return { status: "not_connected", counts };
+    return { status: finished ? "ok" : "partial", counts };
+  }
+}
