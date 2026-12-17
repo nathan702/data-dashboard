@@ -51,7 +51,7 @@ function toRow(r: ContactRecord, seenAt: string) {
   };
 }
 
-function fromRow(source: ContactTable, row: Record<string, unknown>): ContactRecord {
+export function fromRow(source: ContactTable, row: Record<string, unknown>): ContactRecord {
   const s = (v: unknown) => (typeof v === "string" ? v : null);
   const hasAddress = row.address_line1 || row.zip || row.city;
   return {

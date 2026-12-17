@@ -1,5 +1,7 @@
 import { BigQueryContactStore } from "./bigqueryStore.js";
 import { makeLogger, type Logger } from "./log.js";
+import { BigQueryBuildStore } from "./match/bigqueryBuildStore.js";
+import { buildSelfCheck, runBuild } from "./match/run.js";
 import { SecretManagerStore, type SecretStore } from "./secrets.js";
 import { CampminderContacts, checkContactsSheet, type SheetReader } from "./sources/campminder.js";
 import { FareharborContacts } from "./sources/fareharbor.js";
@@ -10,6 +12,8 @@ import type { ContactRecord } from "./types.js";
  * The customers-ingest Cloud Run job. Steps (the job's argument):
  * - "ingest" (default, hourly): every contact source that's ready
  *   (Campminder's contacts sheet, then FareHarbor bookings).
+ * - "build" (the customers-build job, hourly at :25): matching, raw_contacts →
+ *   the customers tables (match/build.ts). "build-selfcheck" (each deploy).
  * - "selfcheck" (each deploy): runs every BigQuery query ingestion uses
  *   against a scratch table with one made-up row, and fails if any is
  *   rejected. Prints counts only.
@@ -119,10 +123,18 @@ async function main() {
   const log = makeLogger();
   const projectId = process.env.GCP_PROJECT_ID;
   if (!projectId) throw new Error("GCP_PROJECT_ID is not set");
-  const store = new BigQueryContactStore(projectId, "raw_contacts", "customers_admin", process.env.BQ_LOCATION ?? "US");
+  const location = process.env.BQ_LOCATION ?? "US";
   const step = process.argv[2] ?? "ingest";
-  const secrets = new SecretManagerStore(projectId);
-  const ok = step === "selfcheck" ? await selfCheck(store, log, { secrets }) : await ingest(secrets, store, log);
+  let ok: boolean;
+  if (step === "build") ok = await runBuild(new BigQueryBuildStore(projectId, location), log);
+  else if (step === "build-selfcheck") ok = await buildSelfCheck(new BigQueryBuildStore(projectId, location), new BigQueryBuildStore(projectId, location, "_selfcheck_"), log);
+  else {
+    const store = new BigQueryContactStore(projectId, "raw_contacts", "customers_admin", location);
+    const secrets = new SecretManagerStore(projectId);
+    if (step === "selfcheck") ok = await selfCheck(store, log, { secrets });
+    else if (step === "ingest") ok = await ingest(secrets, store, log);
+    else throw new Error("unknown step");
+  }
   process.exitCode = ok ? 0 : 1;
 }
 

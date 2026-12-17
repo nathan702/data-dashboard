@@ -120,6 +120,29 @@ else
   CUSTOMERS_OK=skipped
 fi
 
+echo "==> Customer database: matching build (Cloud Run job, hourly at :25; docs/CUSTOMER_DATABASE.md)"
+# Runs as customers-build: reads raw_contacts and customers_admin, writes the
+# customers dataset. Each deploy runs its self-check: every query and load,
+# on scratch tables with made-up people, which it then drops.
+CUST_BUILD_SA="customers-build@$PROJECT_ID.iam.gserviceaccount.com"
+BUILD_OK=1
+if gcloud iam service-accounts describe "$CUST_BUILD_SA" >/dev/null 2>&1; then
+  gcloud run jobs deploy customers-build --image="$REPO/customers:$TAG" --region="$REGION" \
+    --service-account="$CUST_BUILD_SA" --task-timeout=1800 --max-retries=0 --memory=2Gi \
+    --command=node --args=services/customers/dist/job.js,build --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,BQ_LOCATION=$BQ_LOCATION"
+  gcloud run jobs add-iam-policy-binding customers-build --region="$REGION" \
+    --member="serviceAccount:$SCHED_SA" --role=roles/run.invoker >/dev/null
+  BUILD_URI="https://run.googleapis.com/v2/projects/$PROJECT_ID/locations/$REGION/jobs/customers-build:run"
+  if gcloud scheduler jobs describe customers-build --location="$REGION" >/dev/null 2>&1; then SCHED_CMD=update; else SCHED_CMD=create; fi
+  gcloud scheduler jobs "$SCHED_CMD" http customers-build --location="$REGION" \
+    --schedule="25 * * * *" --time-zone="America/New_York" \
+    --uri="$BUILD_URI" --http-method=POST --oauth-service-account-email="$SCHED_SA"
+  gcloud run jobs execute customers-build --region="$REGION" --args=services/customers/dist/job.js,build-selfcheck --wait >/dev/null 2>&1 || BUILD_OK=0
+else
+  echo "   skipped: run infra/setup.sh first (no customers-build account yet)"
+  BUILD_OK=skipped
+fi
+
 echo "==> Web app"
 npm ci
 npm run build -w packages/shared
@@ -137,6 +160,12 @@ if [ "$CUSTOMERS_OK" = 1 ]; then
   echo "   ok    customer database: ingestion queries run (raw_contacts), Campminder contacts sheet readable"
 elif [ "$CUSTOMERS_OK" = 0 ]; then
   echo "   FAIL  customer database: ingestion queries or Campminder contacts sheet — Logs: Cloud Run → Jobs → customers-ingest → the selfcheck execution"
+  FAILED=1
+fi
+if [ "$BUILD_OK" = 1 ]; then
+  echo "   ok    customer database: matching build queries and loads run (customers)"
+elif [ "$BUILD_OK" = 0 ]; then
+  echo "   FAIL  customer database: matching build — Logs: Cloud Run → Jobs → customers-build → the build-selfcheck execution"
   FAILED=1
 fi
 CHECK=$(curl -sS --max-time 180 "$API_URL/healthz/deep" || echo '{"ok":false,"checks":[{"name":"reach API","ok":false}]}')
