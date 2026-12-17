@@ -260,19 +260,39 @@ unmatched is "Unassigned" and flagged.
     Dropped: forecasts (no outside factors; could mislead) and campers per
     age group per week (staffing).
 
-    **Order from here:** 14 test and live separation, 13.4 capacity and
-    waitlists, 15 customer database, 16 intranet, 18 FareHarbor sell-through,
-    then 17 the Cloud bill (moved to the end).
+    **Order from here (December 2026):** 15 customer database (in its own
+    session), 14 test and live separation, 13.4 capacity and waitlists, 16
+    intranet, 18 FareHarbor sell-through, then 17 the Cloud bill. 19 Camp
+    page speed waits on approval of its cost.
 14. **Test and live separation**: a second website (`…-test`) in the same Google
    Cloud project, reading the same raw data into its own tables; changes deploy
-   to test first and are promoted to live.
-15. **Merged customer database + email sync** (Emma today; the tool may change):
+   to test first and are promoted to live. *Drafted plan:* test site
+   `calleva-dashboard-test.web.app` with a TEST banner; API `dashboard-api-test`;
+   tables `staging_test` / `marts_test` built from the same `raw_*` (read-only),
+   rebuilt on each test deploy and hourly; its own Firestore database `test`
+   with live settings copied in; no connectors or digests of its own; the same
+   sign-in. Merging into `main` deploys to test and runs the self-check there;
+   a PR from `main` into a new `live` branch promotes the same images to live
+   (with the live self-check). About $2–5/month. One-time setup by you: the
+   test hosting site, the `test` Firestore database, and letting the `live`
+   branch deploy. *Open questions:* (A) promotion by PR into `live` (recommended)
+   or a button; (B) copy live settings to test on every deploy (recommended) or
+   once; (C) `calleva-dashboard-test.web.app` or `test.data.calleva.org`; (D)
+   hourly test tables or every 15 minutes.
+15. **Merged customer database + email sync** ← *next, in its own session*
+    (Emma today; the tool may change):
     read-only, rebuilt from the source systems, in BigQuery in its own
     access-restricted dataset. Matching: email, then phone, then standardized
     address + last name (apartment numbers must match); people and households as
     separate layers; "always/never merge" rules only if needed; preview matches
     before turning it on. The email tool holds subscription status and the sync
     never re-adds unsubscribes. Lookups ~1–2 s, audience searches ~1–5 s.
+    The first time names and contact details would be stored: it starts with a
+    privacy design (what's stored where, who can see it, how long it's kept)
+    for sign-off before any code, an explicit exception to the "no names or
+    emails in the warehouse" rule, limited to its own locked-down dataset. A
+    colleague who will use it has a list of wishes (a shared Claude artifact)
+    to fold into that design.
 16. **Intranet with single sign-on**: launcher at `tools.calleva.org` (the
     webmaster delegates that subdomain with one NS record); apps at
     `<app>.tools.calleva.org`, each in its own Firebase project with automatic
@@ -311,6 +331,10 @@ unmatched is "Unassigned" and flagged.
 - Enter targets (Settings → Targets).
 - Add admins to Firestore `config/access` (until then everyone is an admin).
 - Item 3: add a School column to the Campminder report (and the history tabs).
+- Item 13.3: add the "How did you hear about us?" question as a column to the
+  Campminder report (and the history tabs if they can be re-exported).
+- Item 13.4: set up a Campminder session report (capacity, enrolled, waitlist
+  per session) that the automation writes to a new tab of the same sheet.
 
 ## Notes
 
