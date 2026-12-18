@@ -834,6 +834,7 @@ instance cold). Decisions made while building:
 - *One instance, 2 GiB:* `--max-instances=1` so a write updates the only copy;
   `--memory=2Gi`. A reload keeps the old copy serving unless the heap is past
   700 MB, when it's dropped first (BigQuery answers during the load).
+  (Changed in PR 7f: 4 GiB, and the old copy is always kept.)
   Request-based billing is kept: the scheduler's calls keep the instance
   alive without paying for idle time. Expected cost: about $0–2 a month.
 - *Writes:* notes, aid rules and removals go to BigQuery first, then memory
@@ -856,6 +857,29 @@ instance cold). Decisions made while building:
   Settings → Financial aid: `tabledata.list` returns it with fractions of a
   second, the BigQuery store in whole seconds. The copy now rounds it the
   same way, and the tests write the build time with fractions.
+
+**PR 7f · Keeping the copy fast all day** (built, after the first day
+live). The service log showed loads of 44–52 s when a request was waiting
+on them, but 4–9 minutes after a fresh start, and a fresh start in the
+middle of working hours after a reload had reached 1.36 GB of the 1.7 GB
+heap (most likely out of memory). Meanwhile everything ran at BigQuery speed,
+which is what users noticed. Decisions:
+- *4 GiB, and the old copy is never dropped:* it keeps answering while the
+  hourly reload builds the new one (the 700 MB rule from PR 7e is gone).
+  Heap limit 3.4 GB. Still billed only while handling requests: cents more
+  a month.
+- *Reloads come from the warm-up call:* Cloud Run nearly stops the processor
+  between requests, so a load started in the background by a page view
+  crawled. The scheduler's call waits for its load, so it has the processor.
+  A request starts a load only when there's no copy (after a fresh start;
+  retried after a minute) or the copy hasn't been checked for an hour
+  (outside the scheduler's hours).
+- *The real size:* after a load, a full garbage collection runs before the
+  heap is measured, so `crm copy … heapMb` and the self-check report what
+  the copy really keeps, not the rows it was read from.
+- Still slow: the first minutes after a fresh start outside working hours
+  (BigQuery speed while the copy loads). Keeping one instance always on
+  would remove that; see SETUP.md.
 
 **PR 9 · Always/never merge rules** (only if the preview showed the need).
 

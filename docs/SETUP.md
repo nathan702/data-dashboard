@@ -398,9 +398,12 @@ Scheduler's `customers-warm` job keeps it loaded every 10 minutes, Monday to
 Friday 8:00–19:50 Eastern. To change the hours, edit `CUSTOMERS_WARM_HOURS`
 (cron hours, e.g. `7-21`) and `CUSTOMERS_WARM_DAYS` (e.g. `1-6` adds
 Saturday) in `infra/config.sh`; the next deploy updates the job. Outside those
-hours the first request after a quiet spell takes a few seconds and is
-answered from BigQuery while the copy loads. To keep it warm around the
-clock (about $15–25 a month at 2 GiB), change `--min-instances=0` to `1` for
+hours the first request after a quiet spell takes a few seconds, and pages
+run at BigQuery speed for the few minutes the copy takes to load (PR 7f:
+reloads during working hours keep the old copy answering, so they aren't
+noticed). Each `loaded` line below should say roughly `ms=40000–60000` when the
+scheduler started it. To keep it warm around the
+clock (about $25–40 a month at 4 GiB), change `--min-instances=0` to `1` for
 customers-api in `infra/deploy.sh`.
 
 How the copy is doing (Cloud Shell; prints load status, timings and counts
