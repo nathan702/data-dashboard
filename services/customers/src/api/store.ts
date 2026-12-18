@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import {
+  BUSINESS_LINES_WITH_UNASSIGNED,
+  type CrmMoneyBookingLine,
   type AidCandidate,
   type AidRule,
   CRM_SEARCH_LIMIT,
@@ -136,29 +138,58 @@ export const toBooking = (b: Pick<PersonBookingOut, "personId" | "bookingUuid" |
 export const sessionOrder = (a: CrmCampSession, b: CrmCampSession) => b.season - a.season || (a.start ?? "").localeCompare(b.start ?? "") || a.sessionName.localeCompare(b.sessionName);
 export const bookingOrder = (a: CrmBooking, b: CrmBooking) => (b.serviceDate ?? "").localeCompare(a.serviceDate ?? "") || a.bookingUuid.localeCompare(b.bookingUuid);
 
-/** Money by season from charges and credits and booking totals (cents in, dollars out). */
+/** What Money needs of a booking. */
+export type MoneyBooking = Pick<PersonBookingOut, "personId" | "bookingUuid" | "season" | "businessLine" | "item" | "status" | "serviceDate" | "guests" | "revenueCents">;
+
+const lineRank = (l: string) => {
+  const i = (BUSINESS_LINES_WITH_UNASSIGNED as readonly string[]).indexOf(l);
+  return i < 0 ? BUSINESS_LINES_WITH_UNASSIGNED.length : i;
+};
+
+/**
+ * Money by season from charges and credits and FareHarbor bookings (cents in,
+ * dollars out). Bookings with an amount are listed by business line, in the
+ * dashboard's order; bookings whose amount is hidden are left out.
+ */
 export function moneyBySeason(
   lines: Array<Pick<MoneyLineOut, "personId" | "season" | "type" | "category" | "item" | "sessionName" | "postDate" | "cents">>,
-  bookings: Array<{ season: number; revenueCents: number | null }>,
+  bookings: MoneyBooking[],
 ): CrmMoneyResponse {
-  const seasons = new Map<number, { lines: CrmMoneyLine[]; charges: number; credits: number; bookings: number }>();
-  const at = (season: number) => seasons.get(season) ?? (seasons.set(season, { lines: [], charges: 0, credits: 0, bookings: 0 }), seasons.get(season)!);
+  type Group = { cents: number; lines: CrmMoneyBookingLine[] };
+  const seasons = new Map<number, { lines: CrmMoneyLine[]; charges: number; credits: number; bookings: number; groups: Map<string, Group> }>();
+  const at = (season: number) => seasons.get(season) ?? (seasons.set(season, { lines: [], charges: 0, credits: 0, bookings: 0, groups: new Map() }), seasons.get(season)!);
   for (const l of lines) {
     const s = at(l.season);
     s.lines.push({ personId: l.personId, season: l.season, type: l.type, category: l.category, item: l.item, sessionName: l.sessionName, postDate: l.postDate, amount: l.cents / 100 });
     if (l.type === "debit") s.charges += l.cents;
     else s.credits -= l.cents;
   }
-  for (const b of bookings) if (b.revenueCents !== null) at(b.season).bookings += b.revenueCents;
+  for (const b of bookings) {
+    if (b.revenueCents === null) continue;
+    const s = at(b.season);
+    s.bookings += b.revenueCents;
+    const g = s.groups.get(b.businessLine) ?? (s.groups.set(b.businessLine, { cents: 0, lines: [] }), s.groups.get(b.businessLine)!);
+    g.cents += b.revenueCents;
+    g.lines.push({ personId: b.personId, bookingUuid: b.bookingUuid, serviceDate: b.serviceDate, item: b.item, guests: b.guests, cancelled: b.status === "cancelled", amount: b.revenueCents / 100 });
+  }
   return {
     seasons: [...seasons]
       .map(([season, t]) => ({
         season, charges: t.charges / 100, credits: t.credits / 100, net: (t.charges - t.credits) / 100, bookings: t.bookings / 100,
         lines: t.lines.sort((a, b) => (a.postDate ?? "").localeCompare(b.postDate ?? "") || (a.item ?? "").localeCompare(b.item ?? "")),
+        bookingGroups: [...t.groups]
+          .sort(([a], [b]) => lineRank(a) - lineRank(b) || a.localeCompare(b))
+          .map(([businessLine, g]) => ({
+            businessLine, total: g.cents / 100,
+            lines: g.lines.sort((a, b) => (a.serviceDate ?? "").localeCompare(b.serviceDate ?? "") || a.bookingUuid.localeCompare(b.bookingUuid)),
+          })),
       }))
       .sort((a, b) => b.season - a.season),
   };
 }
+
+/** Lines a Money reply holds (Campminder lines and bookings), for the access log. */
+export const moneyLineCount = (m: CrmMoneyResponse) => m.seasons.reduce((a, s) => a + s.lines.length + s.bookingGroups.reduce((x, g) => x + g.lines.length, 0), 0);
 
 export interface RemovalInfo {
   personId: string;
@@ -347,6 +378,8 @@ export interface AdminStore {
   logAccess(entry: AccessLogEntry): Promise<void>;
   /** The latest entries for an action (self-check and tests). */
   readAccessLog(action: string, limit: number): Promise<AccessLogEntry[]>;
+  /** BigQuery: how the last access-log row was written (streamed, or the DML fallback). */
+  lastLogWrite?: "stream" | "dml" | null;
   /** The ingest's removals query (self-check): how many hashes. */
   countRemovals(): Promise<number>;
 

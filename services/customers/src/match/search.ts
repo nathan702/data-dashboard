@@ -62,7 +62,13 @@ export function searchKeys(records: ContactRecord[], personOf: (r: ContactRecord
 
 /** What a search box's text asks for; every value is already normalized. */
 export type ParsedSearch =
-  | { kind: "email"; email: string }
+  /**
+   * email: the whole address's match key ("" while it's still being typed);
+   * prefix: the text so far without dots or a +tag, matched against keys
+   * without dots ("" when too short). Either finds the person, so the list
+   * narrows as the address is typed and doesn't empty at "…@gmail.co".
+   */
+  | { kind: "email"; email: string; prefix: string }
   | { kind: "phone"; phone: string }
   | { kind: "zip"; zip: string }
   | { kind: "address"; street: string; unit: string }
@@ -70,6 +76,20 @@ export type ParsedSearch =
   | { kind: "name"; first: string[]; firstPrefix: string; last: string; lastPrefix: boolean; either: boolean };
 
 export const SEARCH_MAX_LENGTH = 200;
+/** One word with a dot or underscore inside ("jane.sm", "j_smith"): the start of an email, not a name. Initials ("J.R.") stay names. */
+const EMAIL_START = /^(?=[^@]*[a-z])[a-z0-9]{2,}[._][a-z0-9._%-]*$/i;
+/** An email prefix needs this many letters or digits. */
+const EMAIL_PREFIX_MIN = 3;
+
+/** The start of an email as typed, compared without dots or a +tag, the way Gmail match keys are kept. */
+export function emailPrefix(raw: string): string | null {
+  const t = raw.trim().toLowerCase().replace(/^mailto:/, "");
+  if (/\s/.test(t) || t.startsWith("@")) return null;
+  // After a +tag nothing more of the key is known, so the prefix stops there.
+  const plus = t.indexOf("+");
+  const out = (plus >= 0 ? t.slice(0, plus) : t).replace(/\./g, "");
+  return out.replace(/[^a-z0-9]/g, "").length >= EMAIL_PREFIX_MIN ? out : null;
+}
 /** A unit typed after a comma: "Apt 5C", "#5C", "Suite 200"… */
 const UNIT_START = /^(#|(apt|apartment|unit|suite|ste|fl|floor|bldg|building|rm|room|lot|spc|space|trlr|trailer|dept|ph|penthouse|bsmt|basement)\b)/i;
 
@@ -82,22 +102,25 @@ const UNIT_START = /^(#|(apt|apartment|unit|suite|ste|fl|floor|bldg|building|rm|
 export function parseSearch(raw: unknown): { ok: true; search: ParsedSearch } | { ok: false; error: string } {
   const q = typeof raw === "string" ? raw.replace(/\s+/g, " ").trim() : "";
   if (q.length < 2 || q.length > SEARCH_MAX_LENGTH) return { ok: false, error: "Type at least 2 characters" };
-  if (q.includes("@")) {
-    const e = normalizeEmail(q);
-    return e ? { ok: true, search: { kind: "email", email: e.matchKey } } : { ok: false, error: "Type the whole email address" };
+  if (q.includes("@") || EMAIL_START.test(q)) {
+    // Part of an address as it's typed ("jane.sm", "jane.smith@exa"), or all of it.
+    const email = normalizeEmail(q)?.matchKey ?? "";
+    const prefix = emailPrefix(q) ?? "";
+    return email || prefix ? { ok: true, search: { kind: "email", email, prefix } } : { ok: false, error: "Keep typing the email address" };
   }
   const bare = q.replace(/[\s().\-+]/g, "");
   if (/^\d+$/.test(bare)) {
-    if (/^\d{5}$/.test(bare) || /^\d{5}-?\d{4}$/.test(q.replace(/\s/g, ""))) return { ok: true, search: { kind: "zip", zip: bare.slice(0, 5) } };
+    // A ZIP is typed as one: "301-55" is the start of a phone number, not ZIP 30155.
+    if (/^\d{5}(-?\d{4})?$/.test(q.replace(/\s/g, ""))) return { ok: true, search: { kind: "zip", zip: bare.slice(0, 5) } };
     const phone = normalizePhone(q);
-    return phone ? { ok: true, search: { kind: "phone", phone } } : { ok: false, error: "Type a 10-digit phone number or a 5-digit ZIP" };
+    return phone ? { ok: true, search: { kind: "phone", phone } } : { ok: false, error: "Keep typing: a whole phone number (10 digits) or ZIP (5 digits)" };
   }
   if (/^\d/.test(q)) {
     // A street address: the part before the first comma ("12 Heron Ln, Poolesville"),
     // and a unit after it ("400 Elm St, Apt 5C").
     const [street, next] = q.split(",").map((x) => x.trim());
     const line = normalizeStreetLine(street, next && UNIT_START.test(next) ? next : null);
-    if (!line || !/[A-Z]/.test(line.street)) return { ok: false, error: "Type a house number and street" };
+    if (!line || !/[A-Z]/.test(line.street)) return { ok: false, error: "Keep typing: a house number and street" };
     return { ok: true, search: { kind: "address", street: line.street, unit: line.unit ? canonicalUnit(line.unit) : "" } };
   }
   // A name: "Last, First" is turned around.
@@ -120,7 +143,7 @@ export function keysMatch(s: ParsedSearch, keys: SearchKey[]): boolean {
   const wordPrefix = (v: string, p: string) => v === p || v.startsWith(`${p} `);
   switch (s.kind) {
     case "email":
-      return has("email", (v) => v === s.email);
+      return has("email", (v) => (!!s.email && v === s.email) || (!!s.prefix && v.replace(/\./g, "").startsWith(s.prefix)));
     case "phone":
       return has("phone", (v) => v === s.phone);
     case "zip":

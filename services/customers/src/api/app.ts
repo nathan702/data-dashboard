@@ -26,7 +26,7 @@ import { keyedHash } from "../keyedHash.js";
 import type { ContactSource } from "../types.js";
 import { cleanAccessList, hasLevel, identify, requireLevel, type AccessListStore, type AuthDeps } from "./access.js";
 import { MemoryPageSettings, SchoolNames, type PageSettingsStore } from "./pageSettings.js";
-import { isHouseholdId, isPersonId, type AdminStore, type CrmStore, type NoteTarget, type PreviewStore, type RemovalWrite } from "./store.js";
+import { isHouseholdId, isPersonId, moneyLineCount, type AdminStore, type CrmStore, type NoteTarget, type PreviewStore, type RemovalWrite } from "./store.js";
 
 export interface CustomersApiOptions {
   /** null: no sign-in (local development only; refused on Cloud Run). */
@@ -139,9 +139,9 @@ export function createCustomersApi(opts: CustomersApiOptions) {
    * Schools, and booking amounts for admins only (money is admins only; balances
    * are never sent to anyone).
    */
-  const shapeDetail = async (req: Request, d: CrmDetail): Promise<CrmDetail> => {
+  const pageExtras = () => Promise.all([schoolNames.namer(), pageSettings.campminderStarts()]);
+  const shapeDetail = (req: Request, d: CrmDetail, [name, campminderStarts]: Awaited<ReturnType<typeof pageExtras>>): CrmDetail => {
     const admin = hasLevel(req.customerViewer?.level ?? null, "admin");
-    const [name, campminderStarts] = await Promise.all([schoolNames.namer(), pageSettings.campminderStarts()]);
     return {
       campminderStarts,
       sessions: d.sessions,
@@ -152,24 +152,26 @@ export function createCustomersApi(opts: CustomersApiOptions) {
 
   api.get("/person/:id", viewer, async (req, res) => {
     const id = String(req.params.id);
-    const out = isPersonId(id) ? await opts.crm.personPage(id) : null;
+    // The page and the school names and season starts are fetched together.
+    const [out, extras] = await Promise.all([isPersonId(id) ? opts.crm.personPage(id) : Promise.resolve(null), pageExtras()]);
     await logged(req, "person_page", isPersonId(id) ? id : null, out ? 1 : 0);
     if (!out) {
       res.status(404).json({ error: "No such person" });
       return;
     }
-    res.json({ ...out, detail: await shapeDetail(req, out.detail) });
+    res.json({ ...out, detail: shapeDetail(req, out.detail, extras) });
   });
 
   api.get("/household/:id", viewer, async (req, res) => {
     const id = String(req.params.id);
-    const out = isHouseholdId(id) ? await opts.crm.householdPage(id) : null;
+    // The page and the school names and season starts are fetched together.
+    const [out, extras] = await Promise.all([isHouseholdId(id) ? opts.crm.householdPage(id) : Promise.resolve(null), pageExtras()]);
     await logged(req, "household_page", isHouseholdId(id) ? id : null, out?.members.length ?? 0);
     if (!out) {
       res.status(404).json({ error: "No such household" });
       return;
     }
-    res.json({ ...out, detail: await shapeDetail(req, out.detail) });
+    res.json({ ...out, detail: shapeDetail(req, out.detail, extras) });
   });
 
   // Money (PR 7b): admins only, logged before it's sent. Charges and credits, never payments or balances.
@@ -178,7 +180,7 @@ export function createCustomersApi(opts: CustomersApiOptions) {
       const id = String(req.params.id);
       const valid = kind === "person" ? isPersonId(id) : isHouseholdId(id);
       const out = valid ? await opts.crm.money(kind, id) : null;
-      await logged(req, "money_view", valid ? id : null, out?.seasons.reduce((a, s) => a + s.lines.length, 0) ?? 0);
+      await logged(req, "money_view", valid ? id : null, out ? moneyLineCount(out) : 0);
       if (!out) {
         res.status(404).json({ error: kind === "person" ? "No such person" : "No such household" });
         return;

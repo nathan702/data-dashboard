@@ -331,7 +331,8 @@ of the site, at `/crm` with its own top bar; people on the list choose
 Dashboard or CRM after signing in and switch with the button at the top
 right, and nobody else sees it. Everyone on the list gets **Search** (one
 box: a name, email, phone, ZIP or street address; up to 50 people with their
-households) and the **person and household pages** (contacts, households
+households; the list narrows as you type: names and the start of an email
+at once, phone numbers, ZIPs and addresses once complete) and the **person and household pages** (contacts, households
 and members by role, activity by season; campers show first and last name
 and birth year only). The search text is sent in the request body, so it
 never appears in a URL or a request log. Admins also see the **Match
@@ -373,6 +374,24 @@ parents' occupation categories, how the family heard about us, bookings with
 guest types, and the household's distance to Poolesville on a small map.
 Money (charges, credits, booking totals; never payments or balances) is on
 the Money tab for admins only, and opening it is logged.
+
+**Business lines and speed** (PR 7c). The pages show a business line ×
+season table and one tab per business line (Camp, Haunted Forest, Events…),
+as the dashboard separates them; Money lists FareHarbor bookings by business
+line under each season. Access-log rows are streamed into BigQuery, so a
+search or page no longer waits on a query job; each deploy streams one row
+(action `selfcheck_stream`) to check it. customers-api still scales to zero,
+so the first request after a quiet spell takes a few seconds longer. To keep
+one instance warm (about $10–15 a month), change `--min-instances=0` to `1`
+for customers-api in `infra/deploy.sh`.
+
+How much the CRM costs in BigQuery, last 7 days (prints query kinds, counts
+and bytes only; short queries that ran without a job aren't listed, and the
+first 1 TiB a month is free):
+
+```bash
+bq query --use_legacy_sql=false --location=US --format=pretty 'SELECT statement_type, COUNT(*) AS jobs, ROUND(AVG(total_bytes_billed)/1e6, 1) AS avg_mb_billed, ROUND(SUM(total_bytes_billed)/POW(1024,4)*6.25, 4) AS est_usd_before_free_tier FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT WHERE creation_time > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) AND user_email LIKE "customers-api@%" GROUP BY statement_type ORDER BY jobs DESC'
+```
 
 Check from Cloud Shell (prints counts only):
 

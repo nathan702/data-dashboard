@@ -1,13 +1,14 @@
 import { lazy, Suspense, useState, type ReactNode } from "react";
-import { addDays, businessLineLabel, campminderCalendar, isBusinessLineOrUnassigned, type CrmActivityRow, type CrmBooking, type CrmCampSession, type CrmDetail, type NoteTargetKind } from "@dash/shared";
+import { addDays, BUSINESS_LINES_WITH_UNASSIGNED, businessLineLabel, campminderCalendar, isBusinessLineOrUnassigned, type CrmActivityRow, type CrmBooking, type CrmCampSession, type CrmDetail, type NoteTargetKind } from "@dash/shared";
 import { useCrmMoney, useCustomersMe, usePreviewHousehold, usePreviewPerson } from "../lib/customers";
 import { LinkRows, n, plural, Problem, RecordRows, SimpleTable } from "./Customers";
 import { money } from "./CrmSensitive";
 
 /**
  * The person and household pages' shared frame (PR 7b): a key-facts strip, a
- * timeline with one column per season, then tabs (Camp, Bookings, Money,
- * Notes, Sources). Tabs with nothing in them are hidden; Money and Sources
+ * business line × season table, then tabs: one per business line the person
+ * or household has anything in (as the dashboard separates them: Camp,
+ * Haunted Forest, Events…), then Money, Notes and Sources. Money and Sources
  * are for admins, Notes for the sensitive level (admins).
  */
 
@@ -32,32 +33,87 @@ export function KeyFacts({ items }: { items: Array<[string, ReactNode]> }) {
   );
 }
 
-/** One column per season, oldest first: what happened that season. */
-export function SeasonTimeline({ activity, detail }: { activity: CrmActivityRow[]; detail: CrmDetail }) {
-  const seasons = [...new Set([...activity.map((a) => a.season), ...detail.sessions.map((s) => s.season), ...detail.bookings.map((b) => b.season)])].sort((a, b) => a - b);
-  if (seasons.length === 0) return <p className="muted">No camp sessions or bookings yet.</p>;
+/** Business lines in the dashboard's order (unknown ones last, by name). */
+export function lineOrder(a: string, b: string) {
+  const rank = (l: string) => {
+    const i = (BUSINESS_LINES_WITH_UNASSIGNED as readonly string[]).indexOf(l);
+    return i < 0 ? BUSINESS_LINES_WITH_UNASSIGNED.length : i;
+  };
+  return rank(a) - rank(b) || a.localeCompare(b);
+}
+
+/** The business lines a page has anything in: camp sessions (any status) or bookings. */
+export function linesOf(detail: CrmDetail, activity: CrmActivityRow[] = []) {
+  return [...new Set([...activity.map((a) => a.businessLine), ...detail.sessions.map((s) => s.businessLine), ...detail.bookings.map((b) => b.businessLine)])].sort(lineOrder);
+}
+
+function ActivityCell({ rows, household }: { rows: CrmActivityRow[]; household: boolean }) {
+  const sessions = rows.reduce((a, r) => a + r.campSessions, 0);
+  const campers = rows.reduce((a, r) => a + (r.campers ?? 0), 0);
+  const bookings = rows.reduce((a, r) => a + r.bookings, 0);
+  const guests = rows.reduce((a, r) => a + r.guests, 0);
+  if (!sessions && !bookings) return null;
   return (
-    <div className="season-timeline" role="list">
-      {seasons.map((season) => {
-        const sessions = detail.sessions.filter((s) => s.season === season);
-        const enrolled = sessions.filter((s) => s.enrolled);
-        const other = sessions.length - enrolled.length;
-        const programs = [...new Set(enrolled.map((s) => s.program ?? s.sessionName))];
-        const bookings = detail.bookings.filter((b) => b.season === season);
-        const live = bookings.filter((b) => !b.cancelled);
-        const lines = [...new Set(activity.filter((a) => a.season === season).map((a) => lineLabel(a.businessLine)))];
-        return (
-          <div key={season} className="season-col" role="listitem">
-            <div className="season-year">{season}</div>
-            {enrolled.length > 0 && <div>{plural(enrolled.length, "camp session")}</div>}
-            {programs.length > 0 && <div className="muted">{programs.join(", ")}</div>}
-            {other > 0 && <div className="muted">{plural(other, "session")} not enrolled</div>}
-            {live.length > 0 && <div>{plural(live.length, "booking")}, {plural(live.reduce((a, b) => a + b.guests, 0), "guest")}</div>}
-            {bookings.length > live.length && <div className="muted">{n(bookings.length - live.length)} cancelled</div>}
-            {lines.length > 0 && <div className="season-lines">{lines.join(" · ")}</div>}
-          </div>
-        );
-      })}
+    <>
+      {sessions > 0 && (
+        <div>
+          {plural(sessions, "session")}
+          {household && campers > 0 && <span className="muted"> · {plural(campers, "camper")}</span>}
+        </div>
+      )}
+      {bookings > 0 && (
+        <div>
+          {plural(bookings, "booking")} <span className="muted">· {plural(guests, "guest")}</span>
+        </div>
+      )}
+    </>
+  );
+}
+
+/**
+ * What happened each season, one row per business line as on the dashboard
+ * (newest season first; the table scrolls sideways with the line names kept
+ * in view). Enrolled camp sessions and bookings that weren't cancelled.
+ */
+export function SeasonTimeline({ activity, household = false }: { activity: CrmActivityRow[]; household?: boolean }) {
+  const seasons = [...new Set(activity.map((a) => a.season))].sort((a, b) => b - a);
+  const lines = [...new Set(activity.map((a) => a.businessLine))].sort(lineOrder);
+  if (seasons.length === 0) return <p className="muted">No enrolled camp sessions or bookings yet.</p>;
+  return (
+    <div className="line-timeline-wrap">
+      <table className="line-timeline">
+        <thead>
+          <tr>
+            <th className="line-name">Business line</th>
+            <th className="line-total">All seasons</th>
+            {seasons.map((s) => (
+              <th key={s}>{s}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {lines.map((line) => {
+            const mine = activity.filter((a) => a.businessLine === line);
+            const years = [...new Set(mine.map((a) => a.season))].sort((a, b) => a - b);
+            return (
+              <tr key={line}>
+                <th className="line-name" scope="row">
+                  {lineLabel(line)}
+                </th>
+                <td className="line-total">
+                  <ActivityCell rows={mine} household={false} />
+                  <div className="muted">{years.length > 1 ? `${years[0]}–${years[years.length - 1]} · ${plural(years.length, "season")}` : years[0]}</div>
+                </td>
+                {seasons.map((s) => (
+                  <td key={s}>
+                    <ActivityCell rows={mine.filter((a) => a.season === s)} household={household} />
+                  </td>
+                ))}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 }
@@ -221,27 +277,68 @@ export function CampTab({ detail, names }: { detail: CrmDetail; names: Map<strin
   );
 }
 
-// ---- Bookings ----
+// ---- One tab per business line: its camp sessions and its bookings ----
 
 export function BookingsTab({ bookings, admin, names }: { bookings: CrmBooking[]; admin: boolean; names?: Map<string, string> }) {
+  const seasons = [...new Set(bookings.map((b) => b.season))].sort((a, b) => b - a);
   return (
     <>
-      <SimpleTable head={["Visit", "Item", "Business line", "Guests", "Status", ...(names ? ["Booked by"] : []), ...(admin ? ["Amount#"] : [])]} empty={bookings.length === 0}>
-        {bookings.map((b) => (
-          <tr key={b.bookingUuid} className={b.cancelled ? "row-off" : undefined}>
-            <td>{dateText(b.serviceDate)}</td>
-            <td>{b.item}</td>
-            <td>{lineLabel(b.businessLine)}</td>
-            <td>{b.guestTypes.length ? b.guestTypes.map((g) => `${n(g.count)} ${g.type}`).join(", ") : n(b.guests)}</td>
-            <td>{b.cancelled ? "Cancelled" : (b.status ?? "–")}</td>
-            {names && <td>{names.get(b.personId) ?? "–"}</td>}
-            {admin && <td className="num">{b.amount === null || b.amount === undefined ? "–" : money(b.amount)}</td>}
-          </tr>
-        ))}
-      </SimpleTable>
+      {seasons.map((season) => {
+        const mine = bookings.filter((b) => b.season === season);
+        const live = mine.filter((b) => !b.cancelled);
+        return (
+          <section key={season} className="camp-season">
+            <h3 className="camp-season-title">
+              {season}{" "}
+              <span className="muted">
+                · {plural(live.length, "booking")}, {plural(live.reduce((a, b) => a + b.guests, 0), "guest")}
+                {mine.length > live.length ? ` · ${n(mine.length - live.length)} cancelled` : ""}
+              </span>
+            </h3>
+            <SimpleTable head={["Visit", "Item", "Guests", "Status", ...(names ? ["Booked by"] : []), ...(admin ? ["Amount#"] : [])]}>
+              {mine.map((b) => (
+                <tr key={b.bookingUuid} className={b.cancelled ? "row-off" : undefined}>
+                  <td>{dateText(b.serviceDate)}</td>
+                  <td>{b.item}</td>
+                  <td>{b.guestTypes.length ? b.guestTypes.map((g) => `${n(g.count)} ${g.type}`).join(", ") : n(b.guests)}</td>
+                  <td>{b.cancelled ? "Cancelled" : (b.status ?? "–")}</td>
+                  {names && <td>{names.get(b.personId) ?? "–"}</td>}
+                  {admin && <td className="num">{b.amount === null || b.amount === undefined ? "–" : money(b.amount)}</td>}
+                </tr>
+              ))}
+            </SimpleTable>
+          </section>
+        );
+      })}
       <p className="hint">FareHarbor bookings by visit date; cancelled ones are grey.{admin ? " Amounts (booking total less refunds) are shown to admins only." : ""}</p>
     </>
   );
+}
+
+/** A business line's tab: Campminder sessions (week grid or list), then FareHarbor bookings. */
+export function LineTab({ line, detail, names, admin, household }: { line: string; detail: CrmDetail; names: Map<string, string>; admin: boolean; household: boolean }) {
+  const sessions = detail.sessions.filter((s) => s.businessLine === line);
+  const bookings = detail.bookings.filter((b) => b.businessLine === line);
+  const seasons = new Set(sessions.map((s) => s.season));
+  return (
+    <>
+      {sessions.length > 0 && (
+        <CampTab detail={{ ...detail, sessions, camperSeasons: detail.camperSeasons.filter((c) => seasons.has(c.season)) }} names={names} />
+      )}
+      {sessions.length > 0 && bookings.length > 0 && <h3 className="camp-season-title">Bookings</h3>}
+      {bookings.length > 0 && <BookingsTab bookings={bookings} admin={admin} names={household ? names : undefined} />}
+    </>
+  );
+}
+
+/** The business line tabs a page shows, in the dashboard's order. */
+export function lineTabs(detail: CrmDetail, names: Map<string, string>, admin: boolean, household: boolean): DetailTab[] {
+  return linesOf(detail).map((line) => ({
+    id: `line-${line}`,
+    label: lineLabel(line),
+    show: true,
+    render: () => <LineTab line={line} detail={detail} names={names} admin={admin} household={household} />,
+  }));
 }
 
 // ---- Money (admins) ----
@@ -266,6 +363,7 @@ export function MoneyTab({ kind, id, names, children }: { kind: NoteTargetKind; 
                   {s.bookings ? ` · bookings ${money(s.bookings)}` : ""}
                 </span>
               </h3>
+              {s.lines.length > 0 && s.bookingGroups.length > 0 && <h4 className="money-group-title">Campminder</h4>}
               {s.lines.length > 0 && (
                 <SimpleTable head={["Posted", ...(kind === "household" ? ["Camper"] : []), "Category", "Line item", "Session", "Amount#"]}>
                   {s.lines.map((l, i) => (
@@ -280,10 +378,31 @@ export function MoneyTab({ kind, id, names, children }: { kind: NoteTargetKind; 
                   ))}
                 </SimpleTable>
               )}
+              {s.bookingGroups.map((g) => (
+                <div key={g.businessLine}>
+                  <h4 className="money-group-title">
+                    {lineLabel(g.businessLine)} <span className="muted">· FareHarbor · {plural(g.lines.length, "booking")} · {money(g.total)}</span>
+                  </h4>
+                  <SimpleTable head={["Visit", "Item", "Guests", ...(kind === "household" ? ["Booked by"] : []), "Amount#"]}>
+                    {g.lines.map((l) => (
+                      <tr key={l.bookingUuid} className={l.cancelled ? "row-off" : undefined}>
+                        <td>{dateText(l.serviceDate)}</td>
+                        <td>
+                          {l.item}
+                          {l.cancelled && <span className="muted"> (cancelled)</span>}
+                        </td>
+                        <td className="num">{n(l.guests)}</td>
+                        {kind === "household" && <td>{names.get(l.personId) ?? "–"}</td>}
+                        <td className="num">{money(l.amount)}</td>
+                      </tr>
+                    ))}
+                  </SimpleTable>
+                </div>
+              ))}
             </section>
           ))}
           <p className="hint">
-            Campminder charges and credits (reversed lines left out) and FareHarbor booking totals. Payments, refunds and balances owed are never shown. Admins only; opening this tab is written to the
+            Campminder charges and credits (reversed lines left out), then FareHarbor bookings by business line (each booking's total less refunds). Payments and balances owed are never shown. Admins only; opening this tab is written to the
             access log.
           </p>
         </>

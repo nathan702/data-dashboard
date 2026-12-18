@@ -526,6 +526,25 @@ export interface CrmMoneySeason {
   /** FareHarbor bookings' totals that season. */
   bookings: number;
   lines: CrmMoneyLine[];
+  /** FareHarbor bookings with an amount, by business line (lines in BUSINESS_LINES order). */
+  bookingGroups: CrmMoneyBookingGroup[];
+}
+
+/** One FareHarbor booking in Money: its total less refunds, in dollars. */
+export interface CrmMoneyBookingLine {
+  personId: string;
+  bookingUuid: string;
+  serviceDate: string | null;
+  item: string;
+  guests: number;
+  cancelled: boolean;
+  amount: number;
+}
+
+export interface CrmMoneyBookingGroup {
+  businessLine: string;
+  total: number;
+  lines: CrmMoneyBookingLine[];
 }
 
 /** Admins only; opening it is logged as money_view. */

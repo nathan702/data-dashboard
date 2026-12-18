@@ -717,6 +717,64 @@ while building:
   must equal the marts' own for the same people, counted in SQL. The API's
   adds the detail, money, school-naming and season-start reads.
 
+**PR 7c · Faster pages, business lines, live search** (built, after the
+user tried PR 7b: search, pages and tabs each took seconds; the timeline was
+crowded; they asked for the dashboard's business lines instead of one
+Bookings tab, FareHarbor money and search that narrows as you type).
+Decisions made while building:
+- *Access log streamed:* rows go in by BigQuery streaming (`insertAll`, tens
+  of milliseconds) instead of a DML INSERT (a second or two, on every search,
+  page and tab). Still written, and awaited, before anything is sent. A
+  table created moments ago can't take streamed rows yet, so a refused stream
+  falls back to the DML INSERT. Nothing updates or deletes access-log rows,
+  so rows in the streaming buffer are never a problem.
+- *Quick queries:* customers-api's BigQuery clients use
+  `JOB_CREATION_OPTIONAL`, so short queries are answered by `jobs.query`
+  without creating a job. Such queries still bill as before, but don't
+  appear in `INFORMATION_SCHEMA.JOBS`.
+- *One round per page:* each page's queries (person or household, members,
+  activity, detail, facts) and the school names and season starts run
+  together instead of in two or three rounds. Money checks the person or
+  household exists in the same round as its lines.
+- *School spellings* are kept in memory for 10 minutes (the build is
+  hourly), instead of queried on every page.
+- *Kept in the browser 5 minutes:* pages, tabs and searches are reused for
+  5 minutes and then dropped from memory (was 1 minute), and not fetched
+  again when the window regains focus. Each fetch is a query and a log row.
+- *Warm instance:* not added (the user's call: maybe later).
+  `--min-instances=1` in `infra/deploy.sh` would keep one warm, about
+  $10–15 a month.
+- *Business lines:* the timeline is a business line × season table (newest
+  season first, an "All seasons" column, line names kept in view while it
+  scrolls): enrolled sessions (and campers, on a household) and bookings
+  that weren't cancelled, with guests. The Camp and Bookings tabs became one
+  tab per business line the person or household has anything in, in the
+  dashboard's order (Camp, River School, Events, Haunted Forest, CHAPs…):
+  Campminder sessions of that line (week grid or list) and its FareHarbor
+  bookings by season.
+- *FareHarbor money:* Money lists, under each season, the Campminder lines
+  and then the FareHarbor bookings that have an amount, grouped by business
+  line with a total per line (cancelled ones marked). The money reply
+  gains `bookingGroups`; `money_view`'s `row_count` counts booking lines too.
+- *Live search:* the list follows the box 300 ms after the last key, from 2
+  characters; Enter or Search goes at once. A newer search's list is never
+  replaced by an older one's (results are keyed by their text; the last
+  list stays, dimmed, while the next loads). Each pause is one search in the
+  access log (kind and count, never the text). Names narrow from the first
+  letters of a last name or 3 of a first name. *Email prefixes:* text with an
+  @, or one word with a dot or underscore inside ("jane.sm", initials like
+  "J.R." stay names), matches emails that start with it, compared without
+  dots (Gmail keys have none) and stopping at a +tag; at least 3 letters or
+  digits. A whole-looking address also matches as a prefix, so the list
+  doesn't empty at "…@gmail.co". Phone numbers, ZIPs and addresses search
+  once complete; until then the page says "Keep typing…" (no query, no log
+  row). A ZIP is read only when typed as one, so "301-55" is the start of a
+  phone number.
+- *Self-check:* two email-prefix probe searches, and `access_log_stream`:
+  one row streamed into the real access log (action `selfcheck_stream`, a
+  made-up email, no person; the log's pages never list it) and read back;
+  it fails if the stream fell back to DML.
+
 **PR 9 · Always/never merge rules** (only if the preview showed the need).
 
 ### Session 5 — HubSpot (Phase 3)

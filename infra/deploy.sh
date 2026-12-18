@@ -159,7 +159,10 @@ echo "==> Customer database: API (Cloud Run service customers-api; docs/CUSTOMER
 # access list on every request. Each deploy runs its self-check as the same
 # account (customers-api-check job): every query the API runs (preview,
 # each kind of search, person and household pages), against the real tables,
-# and an access-log row written and read on a scratch table.
+# an access-log row written and read on a scratch table, and one streamed into
+# the real access log (action selfcheck_stream, no person). min-instances
+# stays 0 for now (a cold start adds a few seconds); --min-instances=1 keeps
+# one warm.
 CUST_API_SA="customers-api@$PROJECT_ID.iam.gserviceaccount.com"
 CUST_API_OK=1
 if gcloud iam service-accounts describe "$CUST_API_SA" >/dev/null 2>&1; then
@@ -209,7 +212,7 @@ if [ "$CUST_API_OK" != skipped ]; then
   # Through the website, as a browser would call it, with no sign-in: must be refused (401).
   UNSIGNED=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "https://$PROJECT_ID.web.app/customers-api/me" 2>/dev/null || echo 000)
   if [ "$CUST_API_OK" = 1 ] && [ "$UNSIGNED" = 401 ]; then
-    echo "   ok    customer database: API queries run (preview, search, person and household pages, notes, removals, financial aid, detail, money, schools), unsigned requests refused"
+    echo "   ok    customer database: API queries run (preview, search incl. email prefixes, person and household pages, notes, removals, financial aid, detail, money with bookings, schools), access log streams, unsigned requests refused"
   elif [ "$CUST_API_OK" != 1 ]; then
     echo "   FAIL  customer database: API queries — Logs: Cloud Run → Jobs → customers-api-check → the latest execution"
     FAILED=1

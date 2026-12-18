@@ -13,7 +13,7 @@ export const PREVIEW_TABLES = [
 ];
 
 /** One made-up search of each kind (and both name forms), so every search query runs on the real tables. */
-const PROBE_SEARCHES = ["probe@example.com", "202-555-0199", "20837", "1 Example St", "1 Example St Apt 1", "Probe Selfcheck", "Selfcheck"];
+const PROBE_SEARCHES = ["probe@example.com", "probe.selfch", "probe@exa", "202-555-0199", "20837", "1 Example St", "1 Example St Apt 1", "Probe Selfcheck", "Selfcheck"];
 
 /**
  * Deploy self-check of customers-api (the api-selfcheck step, run as the
@@ -216,6 +216,17 @@ export async function apiSelfCheck(
       await scratch.logAccess({ at: new Date().toISOString(), email: "selfcheck@example.com", action: "selfcheck", targetId: "p_0000000000000000", rowCount: 3 });
       const rows = await scratch.readAccessLog("selfcheck", 1);
       return rows.length === 1 && rows[0]!.email === "selfcheck@example.com" && rows[0]!.targetId === "p_0000000000000000" && rows[0]!.rowCount === 3;
+    }],
+    // The real access log takes rows by streaming (a new scratch table can't
+    // yet, so the round trip above may use the DML fallback). One row a deploy,
+    // action "selfcheck_stream", no person: the log's own pages never list it.
+    ["access_log_stream", async () => {
+      const marker = `selfcheck-${Date.now()}`;
+      await admin.logAccess({ at: new Date().toISOString(), email: "selfcheck@example.com", action: "selfcheck_stream", targetId: marker, rowCount: 1 });
+      const rows = await admin.readAccessLog("selfcheck_stream", 1);
+      const how = admin.lastLogWrite ?? "stream";
+      log.info("api selfcheck access log stream", { write: how, readBack: rows.length });
+      return how === "stream" && rows[0]?.targetId === marker;
     }],
     ["access_list_readable", async () => {
       const l = await access.get();
