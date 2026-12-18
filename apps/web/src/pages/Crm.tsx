@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
 import { CRM_SEARCH_KIND_LABELS, CRM_SEARCH_LIMIT, type CrmHouseholdRef } from "@dash/shared";
+import { ApiError } from "../lib/api";
 import { canSeeSensitive, useCrmHousehold, useCrmPerson, useCrmSearch, useCustomersMe } from "../lib/customers";
-import { BookingsTab, CampTab, DetailTabs, KeyFacts, MapCard, MoneyTab, SeasonTimeline, SourcesTab } from "./CrmDetail";
+import { DetailTabs, KeyFacts, lineTabs, MapCard, MoneyTab, SeasonTimeline, SourcesTab } from "./CrmDetail";
 import type { CrmRemoveResponse } from "@dash/shared";
 import { addressText, consentText, kindLabel, n, nameOf, Page, plural, Problem, SimpleTable, sourcesText } from "./Customers";
 import { AidSection, NotesSection, RemovedChecklist, RemoveSection } from "./CrmSensitive";
@@ -36,17 +37,34 @@ function HouseholdLinks({ refs }: { refs: CrmHouseholdRef[] }) {
   );
 }
 
+/** Live search waits this long after the last key, and starts at 2 characters. */
+const SEARCH_PAUSE_MS = 300;
+const SEARCH_MIN = 2;
+
 export function SearchPage() {
   const [text, setText] = useState(lastSearch);
   const [q, setQ] = useState(lastSearch);
-  const { data, error, isFetching } = useCrmSearch(q);
+  const { data, error, isFetching, isPlaceholderData } = useCrmSearch(q);
+  // As you type, the list follows after a short pause; Enter or Search goes at once.
+  useEffect(() => {
+    const t = text.trim();
+    if (t === q) return;
+    const wait = setTimeout(() => {
+      const next = t.length >= SEARCH_MIN ? t : "";
+      lastSearch = next;
+      setQ(next);
+    }, SEARCH_PAUSE_MS);
+    return () => clearTimeout(wait);
+  }, [text, q]);
   const submit = () => {
     const t = text.trim();
     lastSearch = t;
     setQ(t);
   };
+  // "Keep typing…" (an incomplete phone, ZIP or address) is a hint, not a problem.
+  const unread = error instanceof ApiError && error.status === 400 ? error.message : null;
   return (
-    <Page title="Search" note="One box: a name, email, phone number, ZIP or street address.">
+    <Page title="Search" note="One box: a name, email, phone number, ZIP or street address. The list narrows as you type.">
       <form
         className="card save-form"
         onSubmit={(e) => {
@@ -68,15 +86,18 @@ export function SearchPage() {
           />
         </label>
         <div className="dialog-actions">
-          <button type="submit" className="button button-primary" disabled={text.trim().length < 2 || isFetching}>
+          <button type="submit" className="button button-primary" disabled={text.trim().length < SEARCH_MIN}>
             {isFetching ? "Searching…" : "Search"}
           </button>
-          <span className="hint">Every search is written to the access log (what kind of search and how many people it found, not what you typed).</span>
+          <span className="hint">
+            Names and emails narrow as you type; phone numbers, ZIPs and addresses search once they're complete. Every search is written to the access log (what kind of search and
+            how many people it found, not what you typed).
+          </span>
         </div>
       </form>
-      <Problem error={error} />
-      {data && q && (
-        <>
+      {unread && q ? <p className="muted">{unread}.</p> : <Problem error={error} />}
+      {data && q && !unread && (
+        <div className={isPlaceholderData ? "search-pending" : undefined} aria-busy={isPlaceholderData}>
           <p className="muted">
             Searched by {CRM_SEARCH_KIND_LABELS[data.kind]}: {plural(data.total, "person", "people")}
             {data.total > data.people.length && <> (the first {n(CRM_SEARCH_LIMIT)} shown; add more to narrow it)</>}.
@@ -97,7 +118,7 @@ export function SearchPage() {
               </tr>
             ))}
           </SimpleTable>
-        </>
+        </div>
       )}
     </Page>
   );
@@ -162,11 +183,10 @@ export function CrmPersonPage() {
               ],
             ]}
           />
-          <SeasonTimeline activity={data.activity} detail={d} />
+          <SeasonTimeline activity={data.activity} />
           <DetailTabs
             tabs={[
-              { id: "camp", label: "Camp", show: d.sessions.length > 0, render: () => <CampTab detail={d} names={names} /> },
-              { id: "bookings", label: "Bookings", show: d.bookings.length > 0, render: () => <BookingsTab bookings={d.bookings} admin={admin} /> },
+              ...lineTabs(d, names, admin, false),
               { id: "money", label: "Money", show: admin && (d.sessions.length > 0 || d.bookings.length > 0), render: () => <MoneyTab kind="person" id={p.personId} names={names} /> },
               { id: "notes", label: "Notes", show: sensitive, render: () => <NotesSection kind="person" id={p.personId} /> },
               {
@@ -232,11 +252,10 @@ export function CrmHouseholdPage() {
             </div>
             {f?.location && <MapCard location={f.location} distanceMiles={f.distanceMiles} />}
           </div>
-          <SeasonTimeline activity={data.activity} detail={d} />
+          <SeasonTimeline activity={data.activity} household />
           <DetailTabs
             tabs={[
-              { id: "camp", label: "Camp", show: d.sessions.length > 0, render: () => <CampTab detail={d} names={names} /> },
-              { id: "bookings", label: "Bookings", show: d.bookings.length > 0, render: () => <BookingsTab bookings={d.bookings} admin={admin} names={names} /> },
+              ...lineTabs(d, names, admin, true),
               {
                 id: "money",
                 label: admin ? "Money" : "Financial aid",

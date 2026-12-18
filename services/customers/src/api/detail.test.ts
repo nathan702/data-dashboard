@@ -10,7 +10,7 @@ import { demoMarts } from "../match/store.js";
 import { MemoryAccessList, type VerifiedToken } from "./access.js";
 import { createCustomersApi } from "./app.js";
 import { MemoryPageSettings } from "./pageSettings.js";
-import { MemoryAdminStore, MemoryCrmStore, MemoryPreviewStore } from "./store.js";
+import { MemoryAdminStore, MemoryCrmStore, MemoryPreviewStore, moneyBySeason, moneyLineCount } from "./store.js";
 
 /**
  * PR 7b: full person and household detail. Every CRM viewer gets camp
@@ -121,9 +121,18 @@ describe("person and household detail (PR 7b)", () => {
       [2025, 1350, 400, 950],
     ]);
     expect(m.seasons.flatMap((x) => x.lines).every((l) => l.type === "debit" || l.type === "credit")).toBe(true);
-    expect(s.admin.log.filter((e) => e.action === "money_view").map((e) => [e.targetId, e.rowCount])).toEqual([[h, 8]]);
+    // FareHarbor bookings with an amount are lines too, grouped by business line.
+    expect(m.seasons.flatMap((x) => x.bookingGroups.map((g) => [x.season, g.businessLine, g.total, g.lines.map((l) => l.bookingUuid)]))).toEqual([[2025, "haunted_forest", 120, ["fh-9001"]]]);
+    expect(m.seasons.find((x) => x.season === 2025)!.bookings).toBe(120);
+    // 8 Campminder lines and 1 booking.
+    expect(s.admin.log.filter((e) => e.action === "money_view").map((e) => [e.targetId, e.rowCount])).toEqual([[h, 9]]);
     const booker = await s.get(`/person/${s.person("fareharbor:fh-9001")}/money`);
-    expect((booker.body as CrmMoneyResponse).seasons).toEqual([{ season: 2025, charges: 0, credits: 0, net: 0, bookings: 120, lines: [] }]);
+    expect((booker.body as CrmMoneyResponse).seasons).toEqual([
+      {
+        season: 2025, charges: 0, credits: 0, net: 0, bookings: 120, lines: [],
+        bookingGroups: [{ businessLine: "haunted_forest", total: 120, lines: [{ personId: expect.any(String), bookingUuid: "fh-9001", serviceDate: expect.any(String), item: "Haunted Forest Friday", guests: 4, cancelled: false, amount: 120 }] }],
+      },
+    ]);
     expect((await s.get("/person/p_0000000000000000/money")).status).toBe(404);
     expect((await s.get("/person/nonsense/money")).status).toBe(404);
   });
@@ -146,5 +155,19 @@ describe("person and household detail (PR 7b)", () => {
     await s.get(`/household/${s.household("campminder:cm-1001")}/money`);
     const text = s.lines.join("\n");
     for (const v of [...demoSecrets(), "Poolesville Elementary", "Tuition", "1550"]) expect(text).not.toContain(v);
+  });
+
+  it("lists FareHarbor money by business line in the dashboard's order, leaving hidden amounts out", () => {
+    const b = (bookingUuid: string, businessLine: string, revenueCents: number | null) => ({
+      personId: "p_1", bookingUuid, season: 2026, businessLine, item: "Item", status: "booked", serviceDate: "2026-10-01", guests: 2, revenueCents,
+    });
+    const m = moneyBySeason([], [b("u1", "unassigned", 100), b("u2", "haunted_forest", 200), b("u3", "river_school", 300), b("u4", "events", null), b("u5", "haunted_forest", 50)]);
+    expect(m.seasons[0]!.bookingGroups.map((g) => [g.businessLine, g.total, g.lines.length])).toEqual([
+      ["river_school", 3, 1],
+      ["haunted_forest", 2.5, 2],
+      ["unassigned", 1, 1],
+    ]);
+    expect(m.seasons[0]!.bookings).toBe(6.5);
+    expect(moneyLineCount(m)).toBe(4);
   });
 });

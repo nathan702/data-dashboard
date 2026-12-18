@@ -65,22 +65,41 @@ export function loadOfficialSchools(): OfficialSchool[] {
   return [];
 }
 
+/** The spellings change once an hour (the build), so they're read again after this long. */
+export const SPELLINGS_TTL_MS = 10 * 60_000;
+
 /**
  * Names a school as entered the way Settings → Schools does for the
  * dashboard's reports: an admin's decision, else the matcher's, else (still
  * waiting for review) the review item's name. Resolving takes a moment, so it's
- * redone only when the spellings or the settings change.
+ * redone only when the spellings or the settings change; the spellings
+ * themselves are kept for SPELLINGS_TTL_MS (a query on every page was slow).
  */
 export class SchoolNames {
   private cached: { key: string; map: Map<string, { name: string } | null> } | null = null;
+  private rows: { at: number; value: Promise<Array<{ entered: string; campers: number }>> } | null = null;
   constructor(
     private readonly settings: PageSettingsStore,
     private readonly official: OfficialSchool[],
     private readonly spellings: () => Promise<Array<{ entered: string; campers: number }>>,
+    private readonly now: () => number = Date.now,
   ) {}
 
+  private spellingRows() {
+    if (!this.rows || this.now() - this.rows.at >= SPELLINGS_TTL_MS) {
+      const value = this.spellings();
+      const entry = { at: this.now(), value };
+      this.rows = entry;
+      // A failed read isn't kept.
+      value.catch(() => {
+        if (this.rows === entry) this.rows = null;
+      });
+    }
+    return this.rows.value;
+  }
+
   async namer(): Promise<(entered: string | null) => string | null> {
-    const [stored, rows] = await Promise.all([this.settings.schools(), this.spellings()]);
+    const [stored, rows] = await Promise.all([this.settings.schools(), this.spellingRows()]);
     const settings = readSchoolSettings(stored, this.official) ?? EMPTY_SCHOOL_SETTINGS;
     const kept = rows.filter((r) => cleanSchool(r.entered) !== null);
     const key = createHash("sha1").update(JSON.stringify(kept)).update(JSON.stringify(settings)).digest("hex");

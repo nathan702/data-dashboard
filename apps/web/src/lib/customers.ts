@@ -39,11 +39,18 @@ function useCustomersApi<T>(ready: boolean, key: unknown[], path: string) {
     queryFn: async () => call<T>(`${BASE}${path}`, await getToken()),
     enabled: ready && status === "signed_in",
     placeholderData: keepPreviousData,
-    // Contact details shouldn't linger in memory after the page is left.
-    gcTime: 60_000,
+    // Each read is a BigQuery query and an access-log row, so switching tabs or
+    // coming back to a person within 5 minutes shows what was fetched, and
+    // contact details are dropped from memory 5 minutes after they're left.
+    staleTime: KEEP_MS,
+    gcTime: KEEP_MS,
+    refetchOnWindowFocus: false,
     retry: (count, err) => !(err instanceof ApiError && err.status < 500) && count < 2,
   });
 }
+
+/** How long a page, tab or search result is kept and reused. */
+const KEEP_MS = 5 * 60_000;
 
 /** The signed-in person's level on the customer access list (null: not on it). */
 export function useCustomersMe() {
@@ -70,17 +77,21 @@ export function usePreviewHousehold(id: string | undefined) {
 /**
  * One search (viewers and up). The text goes in a POST body, never a URL, so
  * it isn't in request logs or the browser's history. Each search is written
- * to the access log (its kind and count), so a result is kept for its minute
- * instead of being asked for again.
+ * to the access log (its kind and count), so a result is kept for 5 minutes
+ * instead of being asked for again. While the next search runs, the last
+ * one's list stays (dimmed); results are keyed by their text, so an older
+ * search's answer never replaces a newer one's.
  */
 export function useCrmSearch(q: string) {
   const { getToken, status } = useAuth();
   return useQuery({
     queryKey: ["customers", "search", q],
-    queryFn: async () => call<CrmSearchResponse>(`${BASE}/search`, await getToken(), { method: "POST", body: { q } }),
+    queryFn: async ({ signal }) => call<CrmSearchResponse>(`${BASE}/search`, await getToken(), { method: "POST", body: { q }, signal }),
     enabled: q.length > 0 && status === "signed_in",
+    placeholderData: keepPreviousData,
     staleTime: Infinity,
-    gcTime: 60_000,
+    gcTime: KEEP_MS,
+    refetchOnWindowFocus: false,
     retry: (count, err) => !(err instanceof ApiError && err.status < 500) && count < 2,
   });
 }

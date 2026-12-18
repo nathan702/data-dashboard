@@ -20,7 +20,7 @@ const find = (q: string) => {
 
 describe("reading the search box", () => {
   it("tells email, phone, ZIP, street address and name apart", () => {
-    expect(parsed("Alex.Brightwater+mhf@Example.com")).toEqual({ kind: "email", email: "alex.brightwater@example.com" });
+    expect(parsed("Alex.Brightwater+mhf@Example.com")).toEqual({ kind: "email", email: "alex.brightwater@example.com", prefix: "alexbrightwater" });
     expect(parsed("(202) 555-0101")).toEqual({ kind: "phone", phone: "+12025550101" });
     expect(parsed("+1 202 555 0101")).toEqual({ kind: "phone", phone: "+12025550101" });
     expect(parsed("20837")).toEqual({ kind: "zip", zip: "20837" });
@@ -32,7 +32,7 @@ describe("reading the search box", () => {
   });
 
   it("refuses what it can't read, in plain words", () => {
-    for (const q of ["", "a", "x".repeat(201), "@", "not-an-email@", "123", "2025550", "12", "!!"]) expect(parseSearch(q).ok).toBe(false);
+    for (const q of ["", "a", "x".repeat(201), "@", "ab@", "@example.com", "123", "2025550", "12", "!!"]) expect(parseSearch(q).ok).toBe(false);
     expect(parseSearch(42).ok).toBe(false);
   });
 });
@@ -43,6 +43,25 @@ describe("search keys, normalized like matching", () => {
     expect(find("ALEX.BRIGHTWATER+camp@example.com")).toEqual(["Alexandra Brightwater"]);
     expect(find("sam.achter.berg@gmail.com")).toEqual(["Samuel Achterberg"]);
     expect(find("nobody@example.com")).toEqual([]);
+  });
+
+  it("narrows by the start of an email as it's typed (live search)", () => {
+    expect(parsed("alex.bri")).toEqual({ kind: "email", email: "", prefix: "alexbri" });
+    expect(find("alex.bri")).toEqual(["Alexandra Brightwater"]);
+    expect(find("alex.brightwater@exa")).toEqual(["Alexandra Brightwater"]);
+    // A whole-looking address still finds the person while the last letter is missing.
+    expect(find("alex.brightwater@example.co")).toEqual(["Alexandra Brightwater"]);
+    // Gmail keys have no dots, so a dotted start still finds them.
+    expect(find("sam.achter")).toEqual(["Samuel Achterberg"]);
+    expect(find("nobody.here")).toEqual([]);
+    // Phones with dots and initials stay what they were.
+    expect(parsed("202.555.0102")).toMatchObject({ kind: "phone" });
+    expect(parsed("J.R. Smith")).toMatchObject({ kind: "name" });
+    expect(parsed("J.R.")).toMatchObject({ kind: "name" });
+  });
+
+  it("asks to keep typing while a phone, ZIP or address is incomplete", () => {
+    for (const q of ["301", "301-55", "2083", "12"]) expect(parseSearch(q)).toMatchObject({ ok: false, error: expect.stringMatching(/^Keep typing/) });
   });
 
   it("finds by phone in any format", () => {

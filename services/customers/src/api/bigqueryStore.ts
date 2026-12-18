@@ -47,11 +47,16 @@ import {
 } from "./store.js";
 
 type Row = Record<string, unknown>;
+/**
+ * Short queries run without creating a BigQuery job (jobs.query answers
+ * directly), which saves a round trip or two on every page.
+ */
+const QUICK_QUERIES = "JOB_CREATION_OPTIONAL" as const;
 type Params = Record<string, string | number | boolean | string[]>;
 // Parameter names avoid BigQuery's reserved words (LIMIT, ROWS, AT, HASH…).
 const TYPES: Record<string, string | string[]> = {
   id: "STRING", page_limit: "INT64", page_offset: "INT64", reason: "STRING",
-  key_value: "STRING", first_names: ["STRING"], first_prefix: "STRING", last_name: "STRING", last_prefix: "BOOL",
+  key_value: "STRING", email_prefix: "STRING", first_names: ["STRING"], first_prefix: "STRING", last_name: "STRING", last_prefix: "BOOL",
 };
 /** customers_admin, where removals live (the API reads them to hide removed people at once). */
 const ADMIN_DATASET = "customers_admin";
@@ -90,7 +95,7 @@ export class BigQueryPreviewStore implements PreviewStore {
     private readonly location = "US",
     private readonly dataset = "customers",
   ) {
-    this.bq = new BigQuery({ projectId });
+    this.bq = new BigQuery({ projectId, defaultJobCreationMode: QUICK_QUERIES });
   }
 
   protected t(name: string) {
@@ -321,7 +326,12 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
     const exact = (kind: string, value: string) => ({ sql: `SELECT DISTINCT person_id FROM ${keys} WHERE kind = '${kind}' AND value = @key_value`, params: { key_value: value } });
     switch (s.kind) {
       case "email":
-        return exact("email", s.email);
+        // The whole key, or the text so far compared without dots (Gmail keys have none).
+        return {
+          sql: `SELECT DISTINCT person_id FROM ${keys} WHERE kind = 'email'
+                AND ((@key_value != '' AND value = @key_value) OR (@email_prefix != '' AND STARTS_WITH(REPLACE(value, '.', ''), @email_prefix)))`,
+          params: { key_value: s.email, email_prefix: s.prefix },
+        };
       case "phone":
         return exact("phone", s.phone);
       case "zip":
@@ -376,7 +386,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
   async personPage(id: string): Promise<CrmPersonDetail | null> {
     if (!(await this.has("people", "households", "household_members"))) return null;
     const hidden = await this.notRemoved("person_id");
-    const [people, households, activity] = await Promise.all([
+    const [people, households, activity, detail] = await Promise.all([
       this.query(
         `SELECT person_id, kind, first_name, last_name, emails, phones, address_line1, address_line2, city, state, zip, birth_year, email_consent, sources
          FROM ${this.t("people")} WHERE person_id = @id ${hidden}`,
@@ -390,6 +400,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
       (await this.has("person_activity"))
         ? this.query(`SELECT season, business_line, camp_sessions, bookings, guests FROM ${this.t("person_activity")} WHERE person_id = @id ORDER BY season DESC, business_line`, { id })
         : Promise.resolve([] as Row[]),
+      this.detail("person_id = @id", id),
     ]);
     const p = people[0];
     if (!p) return null;
@@ -402,7 +413,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
       },
       households: households.map((h) => ({ ...householdRef(h), memberCount: num(h.member_count) })),
       activity: activity.map(activityRow),
-      detail: { campminderStarts: {}, ...(await this.detail("person_id = @id", id)) },
+      detail: { campminderStarts: {}, ...detail },
     };
   }
 
@@ -413,8 +424,9 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
 
   /** PR 7b: camp sessions (any status), what Campminder says per season, and bookings, for the people `where` picks. */
   private async detail(where: string, id: string): Promise<StoreDetail> {
+    const [hasSessions, hasBookings] = await Promise.all([this.has("camper_sessions"), this.has("person_bookings")]);
     const [sessions, bookings] = await Promise.all([
-      (await this.has("camper_sessions"))
+      hasSessions
         ? this.query(
             `SELECT person_id, season, session_name, program, business_line, status_code, status, week_start, week_end,
                CAST(session_start AS STRING) AS session_start, CAST(session_end AS STRING) AS session_end, gender, camp_grade, school_grade, school, years_as_camper
@@ -422,7 +434,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
             { id },
           )
         : Promise.resolve([] as Row[]),
-      (await this.has("person_bookings"))
+      hasBookings
         ? this.query(
             `SELECT person_id, booking_uuid, season, business_line, company, item_name, status, CAST(service_date AS STRING) AS service_day, CAST(booked_date AS STRING) AS booked_day,
                guests, customer_breakdown, revenue_cents
@@ -466,29 +478,37 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
 
   async money(kind: NoteTargetKind, id: string): Promise<CrmMoneyResponse | null> {
     if (!(await this.has("people", "households", "household_members"))) return null;
-    const exists = kind === "person"
-      ? await this.query(`SELECT person_id FROM ${this.t("people")} WHERE person_id = @id ${await this.notRemoved("person_id")}`, { id })
-      : await this.query(`SELECT household_id FROM ${this.t("households")} WHERE household_id = @id`, { id });
-    if (!exists.length) return null;
-    const where = kind === "person" ? "person_id = @id" : await this.membersOf();
-    const [lines, bookings] = await Promise.all([
-      (await this.has("money_lines"))
+    const [hidden, members_of, hasLines, hasBookings] = await Promise.all([this.notRemoved("person_id"), this.membersOf(), this.has("money_lines"), this.has("person_bookings")]);
+    const where = kind === "person" ? "person_id = @id" : members_of;
+    const [exists, lines, bookings] = await Promise.all([
+      kind === "person"
+        ? this.query(`SELECT person_id FROM ${this.t("people")} WHERE person_id = @id ${hidden}`, { id })
+        : this.query(`SELECT household_id FROM ${this.t("households")} WHERE household_id = @id`, { id }),
+      hasLines
         ? this.query(
             `SELECT person_id, season, line_type, category, item, session_name, CAST(post_date AS STRING) AS post_day, amount_cents
              FROM ${this.t("money_lines")} WHERE ${where}`,
             { id },
           )
         : Promise.resolve([] as Row[]),
-      (await this.has("person_bookings"))
-        ? this.query(`SELECT season, revenue_cents FROM ${this.t("person_bookings")} WHERE ${where} AND revenue_cents IS NOT NULL`, { id })
+      hasBookings
+        ? this.query(
+            `SELECT person_id, booking_uuid, season, business_line, item_name, status, CAST(service_date AS STRING) AS service_day, guests, revenue_cents
+             FROM ${this.t("person_bookings")} WHERE ${where} AND revenue_cents IS NOT NULL`,
+            { id },
+          )
         : Promise.resolve([] as Row[]),
     ]);
+    if (!exists.length) return null;
     return moneyBySeason(
       lines.map((l) => ({
         personId: String(l.person_id), season: num(l.season), type: l.line_type === "credit" ? ("credit" as const) : ("debit" as const), category: str(l.category), item: str(l.item),
         sessionName: str(l.session_name), postDate: str(l.post_day), cents: num(l.amount_cents),
       })),
-      bookings.map((b) => ({ season: num(b.season), revenueCents: num(b.revenue_cents) })),
+      bookings.map((b) => ({
+        personId: String(b.person_id), bookingUuid: String(b.booking_uuid), season: num(b.season), businessLine: str(b.business_line) ?? "unassigned", item: str(b.item_name) ?? "(no item)",
+        status: str(b.status), serviceDate: str(b.service_day), guests: num(b.guests), revenueCents: num(b.revenue_cents),
+      })),
     );
   }
 
@@ -500,8 +520,8 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
 
   async householdPage(id: string): Promise<CrmHouseholdDetail | null> {
     if (!(await this.has("people", "households", "household_members"))) return null;
-    const hidden = await this.notRemoved("m.person_id");
-    const [households, members, activity] = await Promise.all([
+    const [hidden, members_of] = await Promise.all([this.notRemoved("m.person_id"), this.membersOf()]);
+    const [households, members, activity, detail, facts] = await Promise.all([
       this.query(`SELECT household_id, label, address_line1, address_line2, city, state, zip, member_count, camper_count, guardian_count FROM ${this.t("households")} WHERE household_id = @id`, { id }),
       this.query(
         `SELECT m.person_id, m.role, p.kind, p.first_name, p.last_name, p.birth_year, p.emails, p.phones, p.sources
@@ -517,6 +537,8 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
             { id },
           )
         : Promise.resolve([] as Row[]),
+      this.detail(members_of, id),
+      this.facts(id),
     ]);
     const h = households[0];
     if (!h) return null;
@@ -534,8 +556,8 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
         }),
       ),
       activity: activity.map(activityRow),
-      detail: { campminderStarts: {}, ...(await this.detail(await this.membersOf(), id)) },
-      facts: await this.facts(id),
+      detail: { campminderStarts: {}, ...detail },
+      facts,
     };
   }
 
@@ -631,9 +653,11 @@ const PARTITIONS: Record<string, { field: string; days: number }> = {
 type ParamType = string | string[];
 
 /**
- * customers_admin, as the customers-api account. Log rows are written by a
- * DML INSERT (a table created moments ago can't take streamed rows yet).
- * `prefix` names the self-check's scratch table ("_selfcheck_access_log").
+ * customers_admin, as the customers-api account. Log rows are streamed in
+ * (tens of milliseconds, where a DML INSERT takes a second or two); a table
+ * created moments ago can't take streamed rows yet, so a refused stream falls
+ * back to a DML INSERT. `prefix` names the self-check's scratch table
+ * ("_selfcheck_access_log").
  */
 export class BigQueryAdminStore implements AdminStore {
   private readonly bq: BigQuery;
@@ -644,8 +668,10 @@ export class BigQueryAdminStore implements AdminStore {
     private readonly prefix = "",
     private readonly dataset = "customers_admin",
   ) {
-    this.bq = new BigQuery({ projectId });
+    this.bq = new BigQuery({ projectId, defaultJobCreationMode: QUICK_QUERIES });
   }
+  /** How the last access-log row was written (the self-check reports it). */
+  lastLogWrite: "stream" | "dml" | null = null;
   private name(n: string) {
     return `${this.prefix}${n}`;
   }
@@ -694,12 +720,23 @@ export class BigQueryAdminStore implements AdminStore {
 
   async logAccess(e: AccessLogEntry) {
     await this.ensureTables();
+    try {
+      await this.bq
+        .dataset(this.dataset)
+        .table(this.name("access_log"))
+        .insert([{ opened_at: e.at, email: e.email, action: e.action, target_id: e.targetId, row_count: e.rowCount }], { raw: false, skipInvalidRows: false, ignoreUnknownValues: false });
+      this.lastLogWrite = "stream";
+      return;
+    } catch {
+      // A new table (or a refused row): write it the slow, sure way instead.
+    }
     await this.bq.query({
       query: `INSERT INTO \`${this.dataset}.${this.name("access_log")}\` (opened_at, email, action, target_id, row_count) VALUES (CURRENT_TIMESTAMP(), @email, @action, @target, @row_count)`,
       params: { email: e.email, action: e.action, target: e.targetId, row_count: e.rowCount },
       types: { email: "STRING", action: "STRING", target: "STRING", row_count: "INT64" },
       location: this.location,
     });
+    this.lastLogWrite = "dml";
   }
 
   async readAccessLog(action: string, limit: number) {
