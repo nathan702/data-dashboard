@@ -1,6 +1,9 @@
+import type { AidRule } from "@dash/shared";
 import { DEMO_CONTACTS } from "../demo.js";
 import type { Logger } from "../log.js";
+import { RemovalFilter } from "../removal.js";
 import { activityKeys, buildActivity } from "./activity.js";
+import { aidKeys, buildAid } from "./aid.js";
 import { buildMatches } from "./build.js";
 import type { BuildStore } from "./store.js";
 
@@ -30,16 +33,35 @@ export async function refreshActivity(store: BuildStore, log: Logger, key: strin
 }
 
 /**
+ * Financial aid (aid.ts): the candidate list and household_aid, from the
+ * marts and the rules ticked on Settings. Rewritten every run, like activity.
+ */
+export async function refreshAid(store: BuildStore, log: Logger, key: string, now = () => new Date()): Promise<boolean> {
+  try {
+    const [previous, credits, rules] = await Promise.all([store.readPrevious(), store.readAidCredits(), store.readAidRules()]);
+    const res = buildAid(previous, credits, rules, key);
+    await store.writeAid(res, now().toISOString());
+    log.info("aid refreshed", { status: "ok", rules: rules.length, candidates: res.candidates.length, householdRows: res.households.length, ...res.totals });
+    return true;
+  } catch (err) {
+    log.error("aid failed", err);
+    return false;
+  }
+}
+
+/**
  * One matching build (the customers-build job, hourly at :25): skipped when no
  * source table and no setting changed since the last build; then the activity
  * from the marts, every run. Logs counts only.
  */
 export async function runBuild(store: BuildStore, log: Logger, key: string, now = () => new Date()): Promise<boolean> {
-  const matched = await runMatching(store, log, now);
-  return (await refreshActivity(store, log, key, now)) && matched;
+  const matched = await runMatching(store, log, key, now);
+  const activity = await refreshActivity(store, log, key, now);
+  const aid = await refreshAid(store, log, key, now);
+  return activity && aid && matched;
 }
 
-async function runMatching(store: BuildStore, log: Logger, now: () => Date): Promise<boolean> {
+async function runMatching(store: BuildStore, log: Logger, key: string, now: () => Date): Promise<boolean> {
   const started = Date.now();
   try {
     const fp = await store.fingerprint();
@@ -47,7 +69,10 @@ async function runMatching(store: BuildStore, log: Logger, now: () => Date): Pro
       log.info("build skipped", { status: "unchanged" });
       return true;
     }
-    const records = await store.readRecords();
+    // Removed people (PR 8) are left out even before ingestion drops their records.
+    const read = await store.readRecords();
+    const { kept: records, dropped: removed } = new RemovalFilter(await store.readRemovalHashes(), key).apply(read);
+    if (removed) log.info("build removals", { removed });
     if (records.length === 0) {
       log.info("build skipped", { status: "no_records" });
       return true;
@@ -126,6 +151,25 @@ export async function buildSelfCheck(real: BuildStore, scratch: BuildStore & { d
       log.info("build selfcheck activity totals", { written: written.campSessions, expected: expected.campSessions, bookingsWritten: written.bookings, bookingsExpected: expected.bookings, guestsWritten: written.guests, guestsExpected: expected.guests });
       return written.campSessions === expected.campSessions && written.bookings === expected.bookings && written.guests === expected.guests;
     }],
+    // Financial aid (PR 8): candidates and household_aid written to scratch,
+    // their totals equal to the marts' own credit lines counted in SQL. With
+    // no rules ticked yet, every credit category stands in, so the household
+    // totals are still checked.
+    ["aid_write_and_totals", async () => {
+      const [credits, realRules] = await Promise.all([real.readAidCredits(), real.readAidRules()]);
+      const rules: AidRule[] = realRules.length ? realRules : [...new Set(credits.map((c) => c.category).filter((c): c is string => !!c))].map((value) => ({ kind: "category", value }));
+      const res = buildAid(realPrevious, credits, rules, key);
+      await scratch.writeAid(res, new Date().toISOString());
+      const [written, expected] = await Promise.all([scratch.readAidTotals(), scratch.martAidTotalsFor(aidKeys(realPrevious, key), rules)]);
+      log.info("build selfcheck aid totals", {
+        realRules: realRules.length, rules: rules.length, candidates: res.candidates.length, creditLines: res.totals.creditLines, unlinkedLines: res.totals.unlinkedLines,
+        categoryLines: written.categoryLines, categoryLinesExpected: expected.categoryLines, itemLines: written.itemLines, itemLinesExpected: expected.itemLines,
+        householdLines: written.householdLines, householdLinesExpected: expected.householdLines,
+        totalsMatch: written.categoryCents === expected.categoryCents && written.itemCents === expected.itemCents && written.householdCents === expected.householdCents,
+      });
+      return JSON.stringify(written) === JSON.stringify(expected);
+    }],
+    ["removals_readable", async () => Array.isArray(await real.readRemovalHashes())],
     ["state_round_trip", async () => {
       const v = new Date().toISOString();
       await scratch.setState("selfcheck", v);

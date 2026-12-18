@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
 import {
+  type AidCandidate,
+  type AidRule,
   CRM_SEARCH_LIMIT,
+  type CrmAidRow,
+  type CrmNote,
+  type CrmRemovalRow,
   type CrmActivityRow,
   type CrmHouseholdDetail,
   type CrmMember,
   type CrmPersonDetail,
   type CrmSearchPerson,
+  type NoteTargetKind,
   PREVIEW_PAGE_SIZE,
   type PreviewHouseholdDetail,
   type PreviewHouseholdRow,
@@ -19,6 +25,7 @@ import {
   type PreviewView,
 } from "@dash/shared";
 import type { ActivityResult } from "../match/activity.js";
+import type { AidResult } from "../match/aid.js";
 import type { BuildResult, HouseholdOut, MatchLink, PersonOut, SourceRecordOut } from "../match/build.js";
 import { keysMatch, type ParsedSearch } from "../match/search.js";
 
@@ -60,7 +67,52 @@ export interface CrmStore {
   search(s: ParsedSearch, limit?: number): Promise<{ total: number; people: CrmSearchPerson[] }>;
   personPage(id: string): Promise<CrmPersonDetail | null>;
   householdPage(id: string): Promise<CrmHouseholdDetail | null>;
+  /**
+   * The source records a note on this person or household follows (PR 8):
+   * a person's own records; a household's records that belong to it alone
+   * (so a camper with two homes doesn't carry one home's notes to the other).
+   * null when the person or household isn't in the latest build.
+   */
+  noteRecords(kind: NoteTargetKind, id: string): Promise<string[] | null>;
+  /** What Remove needs: the person's records, emails and phones, and how many other people share each. */
+  removalInfo(id: string): Promise<RemovalInfo | null>;
+  /** Financial aid by season (sensitive level only). */
+  householdAid(id: string): Promise<CrmAidRow[]>;
+  /** The credit categories and line items the build counted, for Settings → Financial aid. */
+  aidCandidates(): Promise<{ builtAt: string | null; candidates: AidCandidate[] }>;
 }
+
+export interface RemovalInfo {
+  personId: string;
+  sources: string[];
+  /** source:source_id */
+  records: string[];
+  /** Email match keys and E.164 phones, each with how many other people have it. */
+  emails: Array<{ value: string; others: number }>;
+  phones: Array<{ value: string; others: number }>;
+}
+
+/** A note's target as stored: the id and the source records it follows. */
+export interface NoteTarget {
+  kind: NoteTargetKind;
+  id: string;
+  records: string[];
+}
+
+/** One removal: keyed hashes only, plus who, when, why and where the person still is. */
+export interface RemovalWrite {
+  removalId: string;
+  personId: string;
+  by: string;
+  reason: string;
+  sources: string[];
+  rows: Array<{ hash: string; kind: "person" | "source" | "email" | "phone" }>;
+}
+
+/** Card numbers and SSNs, which notes must never hold (the self-check counts them; count only). */
+export const CARD_PATTERN = String.raw`\b(?:\d[ -]?){12,18}\d\b`;
+export const SSN_PATTERN = String.raw`\b\d{3}[- ]\d{2}[- ]\d{4}\b`;
+export const looksSensitive = (text: string) => new RegExp(CARD_PATTERN).test(text) || new RegExp(SSN_PATTERN).test(text);
 
 /** Campers: name and birth year only. Everyone else: no birth year. */
 export function shapeMember(m: CrmMember): CrmMember {
@@ -73,7 +125,14 @@ export class MemoryCrmStore implements CrmStore {
   constructor(
     private readonly res: BuildResult,
     private readonly activity: ActivityResult | null = null,
+    private readonly aid: AidResult | null = null,
+    /** Removed people's ids (the admin store's removals), hidden at once. */
+    private readonly removed: () => Set<string> = () => new Set(),
+    private readonly builtAt: string = new Date().toISOString(),
   ) {}
+  private visible(id: string) {
+    return !this.removed().has(id);
+  }
 
   private refs(p: PersonOut) {
     return this.res.members
@@ -83,7 +142,7 @@ export class MemoryCrmStore implements CrmStore {
   }
 
   async search(s: ParsedSearch, limit = CRM_SEARCH_LIMIT) {
-    const hits = this.res.people.filter((p) => keysMatch(s, this.res.searchKeys.filter((k) => k.personId === p.personId)));
+    const hits = this.res.people.filter((p) => this.visible(p.personId) && keysMatch(s, this.res.searchKeys.filter((k) => k.personId === p.personId)));
     const key = (p: PersonOut) => `${p.lastName ?? ""}\u0000${p.firstName ?? ""}\u0000${p.personId}`;
     hits.sort((a, b) => (key(a) < key(b) ? -1 : 1));
     return {
@@ -97,7 +156,7 @@ export class MemoryCrmStore implements CrmStore {
 
   async personPage(id: string): Promise<CrmPersonDetail | null> {
     const p = this.res.people.find((x) => x.personId === id);
-    if (!p) return null;
+    if (!p || !this.visible(id)) return null;
     const camper = p.kind === "camper";
     return {
       person: {
@@ -116,7 +175,7 @@ export class MemoryCrmStore implements CrmStore {
     const people = new Map(this.res.people.map((p) => [p.personId, p]));
     const rows = (this.activity?.households ?? []).filter((a) => a.householdId === id);
     const members = this.res.members
-      .filter((m) => m.householdId === id)
+      .filter((m) => m.householdId === id && this.visible(m.personId))
       .map((m) => {
         const p = people.get(m.personId)!;
         return shapeMember({ personId: p.personId, role: m.role, kind: p.kind, firstName: p.firstName, lastName: p.lastName, birthYear: p.birthYear, emails: p.emails, phones: p.phones, sources: p.sources });
@@ -131,6 +190,37 @@ export class MemoryCrmStore implements CrmStore {
       activity: rows.map(({ season, businessLine, campSessions, campers, bookings, guests }): CrmActivityRow => ({ season, businessLine, campSessions, campers, bookings, guests })),
     };
   }
+
+  async noteRecords(kind: NoteTargetKind, id: string): Promise<string[] | null> {
+    if (kind === "person") {
+      if (!this.res.people.some((p) => p.personId === id) || !this.visible(id)) return null;
+      return this.res.sourceRecords.filter((r) => r.personId === id).map(recordKey);
+    }
+    if (!this.res.households.some((h) => h.householdId === id)) return null;
+    return this.res.sourceRecords.filter((r) => r.householdIds.length === 1 && r.householdIds[0] === id).map(recordKey);
+  }
+
+  async removalInfo(id: string): Promise<RemovalInfo | null> {
+    const p = this.res.people.find((x) => x.personId === id);
+    if (!p || !this.visible(id)) return null;
+    const keys = (kind: "email" | "phone") =>
+      [...new Set(this.res.searchKeys.filter((k) => k.personId === id && k.kind === kind).map((k) => k.value))].sort().map((value) => ({
+        value,
+        others: new Set(this.res.searchKeys.filter((k) => k.kind === kind && k.value === value && k.personId !== id).map((k) => k.personId)).size,
+      }));
+    return { personId: id, sources: p.sources, records: this.res.sourceRecords.filter((r) => r.personId === id).map(recordKey).sort(), emails: keys("email"), phones: keys("phone") };
+  }
+
+  async householdAid(id: string): Promise<CrmAidRow[]> {
+    return (this.aid?.households ?? []).filter((h) => h.householdId === id).map((h) => ({ season: h.season, aid: h.cents > 0, amount: h.cents / 100, lines: h.lines }));
+  }
+
+  async aidCandidates() {
+    return {
+      builtAt: this.aid ? this.builtAt : null,
+      candidates: (this.aid?.candidates ?? []).map((c) => ({ kind: c.kind, value: c.value, lines: c.lines, total: c.cents / 100 })),
+    };
+  }
 }
 
 /** customers_admin: the access log, and the removals table the ingest reads. */
@@ -142,6 +232,31 @@ export interface AdminStore {
   readAccessLog(action: string, limit: number): Promise<AccessLogEntry[]>;
   /** The ingest's removals query (self-check): how many hashes. */
   countRemovals(): Promise<number>;
+
+  // Notes (PR 8): customers_admin.notes, and note_versions (previous text, 30 days).
+  /** Notes on this target: by its id, or through any of the source records it follows. Newest first. */
+  listNotes(t: NoteTarget): Promise<CrmNote[]>;
+  addNote(t: NoteTarget, noteId: string, body: string, by: string): Promise<void>;
+  /** Moves the old text to note_versions. false when there's no such note. */
+  editNote(noteId: string, body: string, by: string): Promise<boolean>;
+  /** A hard delete (BigQuery's 7-day time travel is the only undo), versions included. */
+  deleteNote(noteId: string): Promise<boolean>;
+  /** Every note on this target (Remove); how many were deleted. */
+  deleteNotesFor(t: NoteTarget): Promise<number>;
+  /** Notes and earlier versions that look like a card number or SSN (self-check; a count only). */
+  countSensitiveNotes(): Promise<number>;
+
+  // Removals (PR 8).
+  addRemoval(r: RemovalWrite): Promise<void>;
+  listRemovals(): Promise<CrmRemovalRow[]>;
+  /** Deletes the removal's rows and records when it was undone (ingestion reads it again). false when unknown. */
+  undoRemoval(removalId: string, by: string): Promise<boolean>;
+  /** People removed but maybe still in the latest build: hidden at once. */
+  removedPersonIds(): Promise<string[]>;
+
+  // Financial aid rules (PR 8): which credit categories and line items count as aid.
+  getAidRules(): Promise<AidRule[]>;
+  setAidRules(rules: AidRule[], by: string): Promise<void>;
 }
 
 /** Person and household ids as the build makes them (p_ / h_ and a hex hash). */
@@ -248,9 +363,32 @@ export class MemoryPreviewStore implements PreviewStore {
   }
 }
 
+interface MemoryNote extends Omit<CrmNote, "versions"> {
+  records: string[];
+}
+interface MemoryVersion {
+  noteId: string;
+  body: string;
+  writtenBy: string | null;
+  writtenAt: string | null;
+  replacedAt: string;
+}
+
 export class MemoryAdminStore implements AdminStore {
   readonly log: AccessLogEntry[] = [];
   tables = false;
+  notes: MemoryNote[] = [];
+  versions: MemoryVersion[] = [];
+  removals: Array<RemovalWrite["rows"][number] & { removalId: string; by: string; at: string; reason: string | null; sources: string[]; personId: string | null }> = [];
+  undos: Array<{ removalId: string; by: string; at: string }> = [];
+  aidRules: AidRule[] = [];
+  private last = 0;
+  /** Strictly increasing times, so "newest first" is well defined in tests. */
+  private now() {
+    this.last = Math.max(Date.now(), this.last + 1);
+    return new Date(this.last).toISOString();
+  }
+  removedIds = () => new Set(this.removals.filter((r) => r.kind === "person" && r.personId).map((r) => r.personId!));
   async ensureTables() {
     this.tables = true;
   }
@@ -261,6 +399,79 @@ export class MemoryAdminStore implements AdminStore {
     return this.log.filter((e) => e.action === action).slice(-limit).reverse();
   }
   async countRemovals() {
-    return 0;
+    return new Set(this.removals.map((r) => r.hash)).size;
+  }
+
+  private follows(n: MemoryNote, t: NoteTarget) {
+    return n.targetKind === t.kind && (n.targetId === t.id || n.records.some((r) => t.records.includes(r)));
+  }
+  async listNotes(t: NoteTarget): Promise<CrmNote[]> {
+    return this.notes
+      .filter((n) => this.follows(n, t))
+      .sort((a, b) => (a.createdAt! < b.createdAt! ? 1 : -1))
+      .map(({ records: _r, ...n }) => ({
+        ...n,
+        versions: this.versions.filter((v) => v.noteId === n.noteId).sort((a, b) => (a.replacedAt < b.replacedAt ? 1 : -1)).map(({ noteId: _n, ...v }) => v),
+      }));
+  }
+  async addNote(t: NoteTarget, noteId: string, body: string, by: string) {
+    this.notes.push({ noteId, targetKind: t.kind, targetId: t.id, records: [...t.records], body, createdBy: by, createdAt: this.now(), editedBy: null, editedAt: null });
+  }
+  async editNote(noteId: string, body: string, by: string) {
+    const n = this.notes.find((x) => x.noteId === noteId);
+    if (!n) return false;
+    this.versions.push({ noteId, body: n.body, writtenBy: n.editedBy ?? n.createdBy, writtenAt: n.editedAt ?? n.createdAt, replacedAt: this.now() });
+    Object.assign(n, { body, editedBy: by, editedAt: this.now() });
+    return true;
+  }
+  async deleteNote(noteId: string) {
+    const before = this.notes.length;
+    this.notes = this.notes.filter((n) => n.noteId !== noteId);
+    this.versions = this.versions.filter((v) => v.noteId !== noteId);
+    return this.notes.length < before;
+  }
+  async deleteNotesFor(t: NoteTarget) {
+    const ids = new Set(this.notes.filter((n) => this.follows(n, t)).map((n) => n.noteId));
+    this.notes = this.notes.filter((n) => !ids.has(n.noteId));
+    this.versions = this.versions.filter((v) => !ids.has(v.noteId));
+    return ids.size;
+  }
+  async countSensitiveNotes() {
+    return [...this.notes.map((n) => n.body), ...this.versions.map((v) => v.body)].filter(looksSensitive).length;
+  }
+
+  async addRemoval(r: RemovalWrite) {
+    const at = this.now();
+    for (const row of r.rows) {
+      const person = row.kind === "person";
+      this.removals.push({ ...row, removalId: r.removalId, by: r.by, at, reason: person ? r.reason : null, sources: person ? r.sources : [], personId: person ? r.personId : null });
+    }
+  }
+  async listRemovals(): Promise<CrmRemovalRow[]> {
+    const ids = [...new Set(this.removals.map((r) => r.removalId))];
+    return ids
+      .map((removalId) => {
+        const rows = this.removals.filter((r) => r.removalId === removalId);
+        const p = rows.find((r) => r.kind === "person");
+        return { removalId, removedAt: rows[0]!.at, removedBy: rows[0]!.by, reason: p?.reason ?? null, sources: p?.sources ?? [], identifiers: rows.filter((r) => r.kind !== "person").length };
+      })
+      .sort((a, b) => (a.removedAt < b.removedAt ? 1 : -1));
+  }
+  async undoRemoval(removalId: string, by: string) {
+    const before = this.removals.length;
+    this.removals = this.removals.filter((r) => r.removalId !== removalId);
+    if (this.removals.length === before) return false;
+    this.undos.push({ removalId, by, at: this.now() });
+    return true;
+  }
+  async removedPersonIds() {
+    return [...this.removedIds()];
+  }
+
+  async getAidRules() {
+    return [...this.aidRules].sort((a, b) => (a.kind + a.value < b.kind + b.value ? -1 : 1));
+  }
+  async setAidRules(rules: AidRule[]) {
+    this.aidRules = rules.map((r) => ({ kind: r.kind, value: r.value }));
   }
 }

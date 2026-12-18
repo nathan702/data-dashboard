@@ -62,6 +62,27 @@ export const DEMO_BOOKINGS: Array<{ bookingUuid: string; serviceYear: number; bu
   { bookingUuid: "fh-0000", serviceYear: 2026, businessLine: "events", guests: 6, status: "booked" },
 ];
 
+/**
+ * Made-up lines of Campminder's Financial report (credits only), as
+ * marts.fct_campminder_transactions would give them: keyed by the camper's
+ * PersonID (hashed when read). Amounts are Campminder's signs: credits
+ * negative. Some are reversed, one is the reversal itself, one belongs to
+ * nobody in DEMO_CONTACTS.
+ */
+export const DEMO_CREDITS: Array<{ personId: string | null; season: number; type: string; category: string | null; item: string | null; amount: number; isReversed: boolean; isReversal: boolean }> = [
+  // Juniper Brightwater: aid in 2025 (one line later reversed, and its reversal), an early-bird discount.
+  { personId: "1003", season: 2025, type: "credit", category: "Financial Aid", item: "Camp Scholarship", amount: -400, isReversed: false, isReversal: false },
+  { personId: "1003", season: 2025, type: "credit", category: "Financial Aid", item: "Camp Scholarship", amount: -150, isReversed: true, isReversal: false },
+  { personId: "1003", season: 2025, type: "credit", category: "Financial Aid", item: "Camp Scholarship", amount: 150, isReversed: false, isReversal: true },
+  { personId: "1003", season: 2026, type: "credit", category: "Summer Camp", item: "Early Bird Discount", amount: -50, isReversed: false, isReversal: false },
+  // Ada Okonkwo-Reyes (two homes): a campership line item under Summer Camp.
+  { personId: "1103", season: 2026, type: "credit", category: "Summer Camp", item: "Campership", amount: -300.5, isReversed: false, isReversal: false },
+  // A payment is never aid, whatever its category.
+  { personId: "1103", season: 2026, type: "payment", category: "Financial Aid", item: null, amount: -999, isReversed: false, isReversal: false },
+  // A camper with no contact record.
+  { personId: "9999", season: 2026, type: "credit", category: "Financial Aid", item: "Camp Scholarship", amount: -200, isReversed: false, isReversal: false },
+];
+
 /** Every name, email and phone in the demo data, for checking logs never contain them. */
 export function demoSecrets(): string[] {
   const out = new Set<string>();

@@ -8,9 +8,12 @@ import { FirestoreAccessList } from "./api/firestoreAccess.js";
 import { MemoryAdminStore, MemoryCrmStore, MemoryPreviewStore } from "./api/store.js";
 import { DEMO_CONTACTS } from "./demo.js";
 import { makeLogger } from "./log.js";
+import { PSEUDONYMIZATION_SECRET } from "./job.js";
 import { buildActivity } from "./match/activity.js";
+import { buildAid } from "./match/aid.js";
 import { buildMatches } from "./match/build.js";
 import { demoMarts } from "./match/store.js";
+import { SecretManagerStore } from "./secrets.js";
 
 /**
  * The customers-api Cloud Run service (same image as the jobs), as the
@@ -31,18 +34,27 @@ const location = env.BQ_LOCATION ?? "US";
 const firebase = authDisabled && demo ? null : initializeApp(projectId ? { projectId } : undefined);
 const demoBuild = demo ? buildMatches(DEMO_CONTACTS, new Map()) : null;
 const demoKey = "demo-key-for-made-up-people-only-0000";
-const demoActivity = demoBuild
-  ? buildActivity(new Map(demoBuild.sourceRecords.map((r) => [`${r.source}:${r.sourceId}`, { personId: r.personId, householdIds: r.householdIds }])), demoMarts(demoKey).camp, demoMarts(demoKey).bookings, demoKey)
-  : null;
+const demoPrevious = demoBuild ? new Map(demoBuild.sourceRecords.map((r) => [`${r.source}:${r.sourceId}`, { personId: r.personId, householdIds: r.householdIds }])) : null;
+const marts = demoMarts(demoKey);
+const demoActivity = demoPrevious ? buildActivity(demoPrevious, marts.camp, marts.bookings, demoKey) : null;
+const demoRules = [{ kind: "category" as const, value: "Financial Aid" }];
+const demoAid = demoPrevious ? buildAid(demoPrevious, marts.aidCredits, demoRules, demoKey) : null;
 const bq = demo ? null : new BigQueryCustomersStore(projectId!, location);
+const memoryAdmin = demo ? new MemoryAdminStore() : null;
+if (memoryAdmin) memoryAdmin.aidRules = demoRules;
+const admin = memoryAdmin ?? new BigQueryAdminStore(projectId!, location);
+// Removals gained columns in PR 8; the tables are checked once at start (and again before any write).
+if (!demo) void admin.ensureTables().catch((err) => log.error("admin tables", err));
+const secrets = projectId ? new SecretManagerStore(projectId) : null;
 const app = createCustomersApi({
   auth: firebase && !authDisabled ? { allowedDomains, verifyIdToken: (t) => getAuth(firebase).verifyIdToken(t, true) } : null,
   allowedDomains: allowedDomains.length ? allowedDomains : ["localhost"],
   access: firebase ? new FirestoreAccessList(getFirestore(firebase)) : new MemoryAccessList({ viewers: [], sensitive: [], admins: ["dev@localhost"] }),
   preview: demoBuild ? new MemoryPreviewStore(demoBuild) : bq!,
-  crm: demoBuild ? new MemoryCrmStore(demoBuild, demoActivity) : bq!,
-  admin: demo ? new MemoryAdminStore() : new BigQueryAdminStore(projectId!, location),
+  crm: demoBuild ? new MemoryCrmStore(demoBuild, demoActivity, demoAid, memoryAdmin!.removedIds) : bq!,
+  admin,
   log,
+  hashKey: async () => (demo ? demoKey : secrets?.get(PSEUDONYMIZATION_SECRET)),
 });
 
 const port = Number(env.PORT ?? 8081);

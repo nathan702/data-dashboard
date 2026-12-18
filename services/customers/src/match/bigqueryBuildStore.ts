@@ -4,14 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BigQuery, type TableField } from "@google-cloud/bigquery";
 import { fromRow, isRateLimit } from "../bigqueryStore.js";
+import type { AidRule } from "@dash/shared";
 import type { ContactRecord, ContactSource } from "../types.js";
 import type { ActivityKey, ActivityResult, BookingActivityRow, CampActivityRow } from "./activity.js";
+import type { AidCreditRow, AidResult } from "./aid.js";
 import { DEFAULT_SETTINGS, type BuildResult, type MatchSettings, type PreviousIds } from "./build.js";
-import type { ActivityTotals, BuildStore } from "./store.js";
+import type { ActivityTotals, AidTotals, BuildStore } from "./store.js";
 
 const SOURCES: ContactSource[] = ["campminder", "fareharbor", "hubspot", "shopify", "square"];
 /** Bump when the matching rules change, so the next run rebuilds even if no source did. */
-export const BUILD_VERSION = "3";
+export const BUILD_VERSION = "4";
 
 const S = (name: string, type = "STRING", mode?: "REQUIRED" | "REPEATED"): TableField => ({ name, type, ...(mode ? { mode } : {}) });
 const ADDRESS = [S("address_line1"), S("address_line2"), S("city"), S("state"), S("zip")];
@@ -32,16 +34,31 @@ export const SCHEMAS: Record<string, TableField[]> = {
     S("household_id", "STRING", "REQUIRED"), S("season", "INT64"), S("business_line"), S("camp_sessions", "INT64"), S("campers", "INT64"), S("bookings", "INT64"), S("guests", "INT64"),
     S("first_season", "INT64"), S("latest_season", "INT64"), S("built_at", "TIMESTAMP"),
   ],
+  // PR 8: financial aid. Candidates are every credit category and line item
+  // in Campminder's Financial report (so the API never reads the marts);
+  // household_aid uses the rules an admin ticked. Amounts in cents.
+  aid_candidates: [S("kind", "STRING", "REQUIRED"), S("value", "STRING", "REQUIRED"), S("lines", "INT64"), S("total_cents", "INT64"), S("built_at", "TIMESTAMP")],
+  household_aid: [S("household_id", "STRING", "REQUIRED"), S("season", "INT64"), S("aid", "BOOL"), S("amount_cents", "INT64"), S("lines", "INT64"), S("built_at", "TIMESTAMP")],
 };
 /** Self-check only (scratch): the records' keys into the marts, to count the marts' totals in SQL. */
 const SCRATCH_SCHEMAS: Record<string, TableField[]> = {
   activity_keys: [S("kind", "STRING", "REQUIRED"), S("activity_key", "STRING", "REQUIRED")],
+  aid_keys: [S("camper_hash", "STRING", "REQUIRED"), S("households", "INT64")],
+  aid_rules_probe: [S("kind", "STRING", "REQUIRED"), S("value", "STRING", "REQUIRED")],
 };
 /** Tables replaced by each build; the rest are appended to. */
-const REPLACED = new Set(["source_records", "people", "households", "household_members", "match_links", "match_guards", "build_state", "search_keys", "person_activity", "household_activity", "activity_keys"]);
+const REPLACED = new Set([
+  "source_records", "people", "households", "household_members", "match_links", "match_guards", "build_state", "search_keys", "person_activity", "household_activity", "activity_keys",
+  "aid_candidates", "household_aid", "aid_keys", "aid_rules_probe",
+]);
 
 const addr = (a: { line1: string | null; line2: string | null; city: string | null; state: string | null; zip: string | null } | null) => ({
   address_line1: a?.line1 ?? null, address_line2: a?.line2 ?? null, city: a?.city ?? null, state: a?.state ?? null, zip: a?.zip ?? null,
+});
+
+const aidTotals = (r: Record<string, unknown>): AidTotals => ({
+  categoryLines: Number(r.category_lines ?? 0), categoryCents: Number(r.category_cents ?? 0), itemLines: Number(r.item_lines ?? 0),
+  itemCents: Number(r.item_cents ?? 0), householdLines: Number(r.household_lines ?? 0), householdCents: Number(r.household_cents ?? 0),
 });
 
 /**
@@ -108,7 +125,11 @@ export class BigQueryBuildStore implements BuildStore {
     );
     const rows = parts.length ? await this.query(parts.join(" UNION ALL ")) : [];
     const settings = await this.readSettings();
-    const text = JSON.stringify({ v: BUILD_VERSION, settings, rows: rows.map((r) => [r.t, String(r.n), String(r.x)]).sort() });
+    // A removal (or its undo) rebuilds at once, before ingestion drops the records.
+    const removals = (await this.exists(this.adminDataset, "removals"))
+      ? await this.query(`SELECT COUNT(*) AS n, BIT_XOR(FARM_FINGERPRINT(\`hash\`)) AS x FROM \`${this.adminDataset}.removals\``)
+      : [];
+    const text = JSON.stringify({ v: BUILD_VERSION, settings, removals: removals.map((r) => [String(r.n), String(r.x)]), rows: rows.map((r) => [r.t, String(r.n), String(r.x)]).sort() });
     return createHash("sha256").update(text).digest("hex");
   }
 
@@ -259,6 +280,84 @@ export class BigQueryBuildStore implements BuildStore {
   /** The build keeps one value (the fingerprint), so the table is simply replaced. */
   async setState(key: string, value: string) {
     await this.load("build_state", [{ key, value, updated_at: new Date().toISOString() }]);
+  }
+
+  /** HASH is a reserved word in BigQuery, so the column is quoted. */
+  async readRemovalHashes() {
+    if (!(await this.exists(this.adminDataset, "removals"))) return [];
+    const rows = await this.query(`SELECT DISTINCT \`hash\` AS h FROM \`${this.adminDataset}.removals\` WHERE \`hash\` IS NOT NULL`);
+    return rows.map((r) => String(r.h));
+  }
+
+  /** The credit lines aid is chosen from: not reversed, not a reversal. Cents, positive for a credit. */
+  private creditsSql() {
+    return `SELECT person_hash, season, category, NULLIF(item_group, '') AS item, CAST(ROUND(-amount * 100) AS INT64) AS cents
+      FROM \`marts.fct_campminder_transactions\`
+      WHERE type = 'credit' AND NOT is_reversed AND NOT is_reversal AND season IS NOT NULL`;
+  }
+
+  async readAidCredits(): Promise<AidCreditRow[]> {
+    if (!(await this.exists("marts", "fct_campminder_transactions"))) return [];
+    const rows = await this.query(
+      `SELECT person_hash, season, category, item, COUNT(*) AS lines, SUM(cents) AS cents FROM (${this.creditsSql()})
+       GROUP BY person_hash, season, category, item`,
+    );
+    const s = (v: unknown) => (typeof v === "string" && v ? v : null);
+    return rows.map((r) => ({ personHash: s(r.person_hash), season: Number(r.season), category: s(r.category), item: s(r.item), lines: Number(r.lines), cents: Number(r.cents ?? 0) }));
+  }
+
+  async readAidRules(): Promise<AidRule[]> {
+    if (!(await this.exists(this.adminDataset, "aid_rules"))) return [];
+    const rows = await this.query(`SELECT kind, value FROM \`${this.adminDataset}.aid_rules\` WHERE kind IN ('category', 'item') AND value IS NOT NULL`);
+    return rows.map((r) => ({ kind: r.kind as AidRule["kind"], value: String(r.value) }));
+  }
+
+  async writeAid(res: AidResult, builtAt: string) {
+    await this.load("aid_candidates", res.candidates.map((c) => ({ kind: c.kind, value: c.value, lines: c.lines, total_cents: c.cents, built_at: builtAt })));
+    await this.load("household_aid", res.households.map((h) => ({ household_id: h.householdId, season: h.season, aid: h.cents > 0, amount_cents: h.cents, lines: h.lines, built_at: builtAt })));
+  }
+
+  async readAidTotals(): Promise<AidTotals> {
+    const c = `\`${this.outDataset}.${this.out("aid_candidates")}\``;
+    const h = `\`${this.outDataset}.${this.out("household_aid")}\``;
+    const rows = await this.query(
+      `SELECT
+         (SELECT IFNULL(SUM(lines), 0) FROM ${c} WHERE kind = 'category') AS category_lines,
+         (SELECT IFNULL(SUM(total_cents), 0) FROM ${c} WHERE kind = 'category') AS category_cents,
+         (SELECT IFNULL(SUM(lines), 0) FROM ${c} WHERE kind = 'item') AS item_lines,
+         (SELECT IFNULL(SUM(total_cents), 0) FROM ${c} WHERE kind = 'item') AS item_cents,
+         (SELECT IFNULL(SUM(lines), 0) FROM ${h}) AS household_lines,
+         (SELECT IFNULL(SUM(amount_cents), 0) FROM ${h}) AS household_cents`,
+    );
+    return aidTotals(rows[0] ?? {});
+  }
+
+  /** Scratch only: loads the campers and rules, then counts the marts' own credit lines for them in SQL. */
+  async martAidTotalsFor(keys: Array<{ key: string; households: number }>, rules: AidRule[]): Promise<AidTotals> {
+    if (!this.prefix) throw new Error("only the self-check's scratch store counts mart totals");
+    if (!(await this.exists("marts", "fct_campminder_transactions"))) return aidTotals({});
+    const linked = keys.length > 0 && rules.length > 0;
+    if (linked) {
+      await this.load("aid_keys", keys.map((k) => ({ camper_hash: k.key, households: k.households })));
+      await this.load("aid_rules_probe", rules.map((r) => ({ kind: r.kind, value: r.value })));
+    }
+    const k = `\`${this.outDataset}.${this.out("aid_keys")}\``;
+    const r = `\`${this.outDataset}.${this.out("aid_rules_probe")}\``;
+    const rows = await this.query(
+      `WITH c AS (${this.creditsSql()})${linked ? `,
+       k AS (SELECT camper_hash, MAX(households) AS households FROM ${k} GROUP BY camper_hash),
+       r AS (SELECT DISTINCT kind, value FROM ${r}),
+       m AS (SELECT c.cents, k.households FROM c JOIN k ON k.camper_hash = c.person_hash
+             WHERE EXISTS (SELECT 1 FROM r WHERE (r.kind = 'category' AND r.value = c.category) OR (r.kind = 'item' AND r.value = c.item)))` : ""}
+       SELECT
+         (SELECT COUNTIF(category IS NOT NULL) FROM c) AS category_lines,
+         (SELECT IFNULL(SUM(IF(category IS NOT NULL, cents, 0)), 0) FROM c) AS category_cents,
+         (SELECT COUNTIF(item IS NOT NULL) FROM c) AS item_lines,
+         (SELECT IFNULL(SUM(IF(item IS NOT NULL, cents, 0)), 0) FROM c) AS item_cents,
+         ${linked ? "(SELECT IFNULL(SUM(households), 0) FROM m)" : "0"} AS household_lines,
+         ${linked ? "(SELECT IFNULL(SUM(cents * households), 0) FROM m)" : "0"} AS household_cents`,
+    );
+    return aidTotals(rows[0] ?? {});
   }
 
   /** Self-check only: drop this store's scratch tables. */

@@ -4,6 +4,7 @@ import { CRM_SEARCH_KINDS, PREVIEW_VIEWS, type CrmHouseholdDetail, type CrmPerso
 import { DEMO_CONTACTS, demoSecrets } from "../demo.js";
 import { makeLogger } from "../log.js";
 import { buildActivity } from "../match/activity.js";
+import { buildAid } from "../match/aid.js";
 import { buildMatches } from "../match/build.js";
 import { demoMarts } from "../match/store.js";
 import { accessLevel, cleanAccessList, decideSignIn, MemoryAccessList, type VerifiedToken } from "./access.js";
@@ -22,7 +23,8 @@ function demoWarehouse() {
   const res = buildMatches(DEMO_CONTACTS, new Map());
   const previous = new Map(res.sourceRecords.map((r) => [`${r.source}:${r.sourceId}`, { personId: r.personId, householdIds: r.householdIds }]));
   const marts = demoMarts(KEY);
-  return { res, previous, crm: new MemoryCrmStore(res, buildActivity(previous, marts.camp, marts.bookings, KEY)) };
+  const aid = buildAid(previous, marts.aidCredits, [{ kind: "category", value: "Financial Aid" }], KEY);
+  return { res, previous, crm: new MemoryCrmStore(res, buildActivity(previous, marts.camp, marts.bookings, KEY), aid) };
 }
 
 function setup(list = { viewers: ["viewer@calleva.org"], sensitive: ["sensitive@calleva.org"], admins: [ADMIN] }) {
@@ -46,6 +48,7 @@ function setup(list = { viewers: ["viewer@calleva.org"], sensitive: ["sensitive@
     crm: warehouse.crm,
     admin,
     log: makeLogger((l) => lines.push(l)),
+    hashKey: async () => KEY,
   });
   const get = (path: string, email = ADMIN) => request(app).get(`/customers-api${path}`).set("Authorization", `Bearer t:${email}`);
   const search = (q: unknown, email = VIEWER) => request(app).post("/customers-api/search").set("Authorization", `Bearer t:${email}`).send({ q });

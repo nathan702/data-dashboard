@@ -19,6 +19,7 @@ import {
   type PreviewStat,
 } from "@dash/shared";
 import { timeAgo } from "../lib/format";
+import { AccessNav } from "./CrmSensitive";
 import { useCustomerAccess, useCustomersMe, usePreviewHousehold, usePreviewList, usePreviewPerson, usePreviewSummary, useSaveCustomerAccess } from "../lib/customers";
 
 /**
@@ -500,7 +501,7 @@ export function HouseholdPage() {
 
 const LEVELS = [
   { key: "admins", label: "Admins", help: "Everything, including this list and the match preview." },
-  { key: "sensitive", label: "Sensitive", help: "Viewers who can also see notes and financial aid (once those are built)." },
+  { key: "sensitive", label: "Sensitive", help: "Viewers who can also see notes and financial aid. Admins have this level; for now only admins get it (decided), so leave this list empty." },
   { key: "viewers", label: "Viewers", help: "Search, and the person and household pages." },
 ] as const;
 
@@ -514,6 +515,7 @@ export function AccessPage() {
   const lines = (s: string) => s.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
   return (
     <Page title="Access" note="Who can open the CRM. Unlike the dashboard, someone on no list can't open anything here.">
+      <AccessNav />
       <Problem error={error} />
       {draft && data && (
         <form

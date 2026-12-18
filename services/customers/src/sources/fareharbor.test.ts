@@ -218,7 +218,7 @@ describe("deploy self-check", () => {
     const lines: string[] = [];
     expect(await selfCheck(new MemoryContactStore(), makeLogger((l) => lines.push(l)))).toBe(true);
     expect(lines.join("\n")).not.toMatch(/probe@|Selfcheck|Example St/);
-    expect(lines).toHaveLength(6);
+    expect(lines).toHaveLength(7);
   });
   it("fails when a query fails", async () => {
     const store = new MemoryContactStore();
@@ -289,5 +289,27 @@ describe("FareHarbor field survey", () => {
   it("makes labels the logger accepts", () => {
     expect(fieldLabel("booking.customers.custom_field_values.custom_field.name")).toMatch(/^[a-z][a-z0-9_.:-]{0,40}$/);
     expect(fieldLabel("guest_field.Waiver – Signed (Y/N)?")).toBe("guest_field.waiver_signed_y_n");
+  });
+});
+
+describe("an undone removal (PR 8)", () => {
+  it("reads every booking again when a removal was undone after the last full read", async () => {
+    const many = Array.from({ length: 30 }, (_, i) => booking(`u${i}`, new Date(Date.parse("2024-01-01T00:00:00Z") + i * 3_600_000).toISOString(), { name: `Guest Number${i}`, email: `guest${i}@example.com` }));
+    const store = new MemoryContactStore();
+    const api = fakeApi({ calleva: many });
+    await reader(store, api).run();
+    const mark = api.calls.length;
+    await new FareharborContacts({
+      secrets: new MemorySecrets(SECRETS), store, log: makeLogger(() => {}), pseudonymizationKey: KEY, fetchImpl: api.fetchImpl,
+      sleep: async () => {}, now: () => new Date("2026-12-18T12:00:00Z"), fullReadAfter: "2026-12-18T11:00:00Z",
+    }).run();
+    expect(api.calls.slice(mark).some((u) => u.searchParams.get("created_after")?.startsWith("2018-12-31"))).toBe(true);
+    // Once that full read is done, the next run doesn't repeat it.
+    const mark2 = api.calls.length;
+    await new FareharborContacts({
+      secrets: new MemorySecrets(SECRETS), store, log: makeLogger(() => {}), pseudonymizationKey: KEY, fetchImpl: api.fetchImpl,
+      sleep: async () => {}, now: () => new Date("2026-12-18T13:00:00Z"), fullReadAfter: "2026-12-18T11:00:00Z",
+    }).run();
+    expect(api.calls.slice(mark2).some((u) => u.searchParams.get("created_after")?.startsWith("2018-12-31"))).toBe(false);
   });
 });

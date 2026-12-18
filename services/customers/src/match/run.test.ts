@@ -54,7 +54,7 @@ describe("build self-check", () => {
     const lines: string[] = [];
     expect(await buildSelfCheck(real, scratch, makeLogger((l) => lines.push(l)), KEY)).toBe(true);
     expect(scratch.dropped).toBe(true);
-    expect(lines.filter((l) => /"step"/.test(l))).toHaveLength(11);
+    expect(lines.filter((l) => /"step"/.test(l))).toHaveLength(13);
   });
 
   it("checks activity on scratch tables against the marts' own totals for the real build's records", async () => {
@@ -80,6 +80,31 @@ describe("build self-check", () => {
     scratch3.martTotalsFor = async () => ({ campSessions: 9, bookings: 2, guests: 6 });
     expect(await buildSelfCheck(real, scratch3, makeLogger(() => {}), KEY)).toBe(false);
   });
+  it("checks financial aid on scratch tables against the marts' own credit lines (PR 8)", async () => {
+    const real = new MemoryBuildStore();
+    real.records = DEMO_CONTACTS;
+    real.marts = demoMarts(KEY);
+    await runBuild(real, makeLogger(() => {}), KEY);
+    // The hourly run wrote candidates (no rules ticked yet, so no household aid).
+    expect(real.aid!.candidates.length).toBeGreaterThan(0);
+    expect(real.aid!.households).toEqual([]);
+    const scratch = Object.assign(new MemoryBuildStore(), { marts: real.marts, async dropScratch() {} });
+    const lines: string[] = [];
+    expect(await buildSelfCheck(real, scratch, makeLogger((l) => lines.push(l)), KEY)).toBe(true);
+    // With no rules ticked, every credit category stands in: Juniper's 400 and 50, Ada's 300.50.
+    expect(await scratch.readAidTotals()).toMatchObject({ categoryLines: 4, categoryCents: 95050, householdLines: 3, householdCents: 75050 });
+    expect(lines.join("\n")).toMatch(/"totalsMatch":true/);
+    // Ticked rules are used when there are some.
+    real.aidRules = [{ kind: "item", value: "Campership" }];
+    const scratch2 = Object.assign(new MemoryBuildStore(), { marts: real.marts, async dropScratch() {} });
+    expect(await buildSelfCheck(real, scratch2, makeLogger(() => {}), KEY)).toBe(true);
+    expect((await scratch2.readAidTotals()).householdCents).toBe(30050);
+    // Totals that don't add up: fails.
+    const scratch3 = Object.assign(new MemoryBuildStore(), { marts: real.marts, async dropScratch() {} });
+    scratch3.martAidTotalsFor = async () => ({ categoryLines: 4, categoryCents: 95050, itemLines: 4, itemCents: 95050, householdLines: 1, householdCents: 30049 });
+    expect(await buildSelfCheck(real, scratch3, makeLogger(() => {}), KEY)).toBe(false);
+  });
+
   it("fails when a query fails, and still drops the scratch tables", async () => {
     const real = new MemoryBuildStore();
     real.readSettings = async () => {

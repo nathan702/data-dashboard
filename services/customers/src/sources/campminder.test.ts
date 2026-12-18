@@ -206,3 +206,23 @@ describe("deploy self-check of the contacts sheet", () => {
     expect(lines.join("\n")).toMatch(/campminder contacts not connected/);
   });
 });
+
+describe("an undone removal (PR 8)", () => {
+  it("drops the removed person, and reads the unchanged sheet again once the removal is undone", async () => {
+    const store = new MemoryContactStore();
+    const secrets = new MemorySecrets({ "pseudonymization-key": KEY, "campminder-contacts-sheet-id": "SHEET" });
+    const run = () => ingest(secrets, store, makeLogger(() => {}), { sheetReader: fakeSheet([HEADER, MAYA]) });
+    expect(await run()).toBe(true);
+    const lena = (rs: Awaited<ReturnType<MemoryContactStore["all"]>>) => rs.some((r) => r.firstName === "Lena");
+    expect(lena(await store.all("campminder"))).toBe(true);
+    store.removals = [emailRemovalHash("lena.o@example.com", KEY)!];
+    expect(await run()).toBe(true);
+    expect(lena(await store.all("campminder"))).toBe(false);
+    // Undo: the hashes go, the sheet hasn't changed, yet Lena comes back.
+    store.removals = [];
+    store.undoneAt = "2026-12-18T15:00:00Z";
+    expect(await run()).toBe(true);
+    expect(lena(await store.all("campminder"))).toBe(true);
+    expect(await store.getCursor("removals:undo_seen")).toBe("2026-12-18T15:00:00Z");
+  });
+});

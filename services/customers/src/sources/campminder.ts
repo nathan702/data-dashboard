@@ -24,7 +24,7 @@ import type { ContactRecord, PostalAddress } from "../types.js";
  */
 export const CONTACTS_SHEET_SECRET = "campminder-contacts-sheet-id";
 export const DEFAULT_TAB = "Contacts";
-const HASH_KEY = "campminder:sheet_hash";
+export const HASH_KEY = "campminder:sheet_hash";
 /** A sheet with far fewer people than stored is probably mid-rewrite: skip it. */
 const MIN_FRACTION_OF_STORED = 0.5;
 const SAFE_ID = /^[A-Za-z0-9_.-]{1,64}$/;

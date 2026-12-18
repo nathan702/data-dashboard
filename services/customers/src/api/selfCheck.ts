@@ -7,7 +7,7 @@ import type { AdminStore, CrmStore, PreviewStore } from "./store.js";
 /** Tables every preview, search and page query reads; the build writes them all. */
 export const PREVIEW_TABLES = [
   "source_records", "people", "households", "household_members", "match_links", "match_stats", "match_guards",
-  "search_keys", "person_activity", "household_activity",
+  "search_keys", "person_activity", "household_activity", "aid_candidates", "household_aid",
 ];
 
 /** One made-up search of each kind (and both name forms), so every search query runs on the real tables. */
@@ -15,9 +15,11 @@ const PROBE_SEARCHES = ["probe@example.com", "202-555-0199", "20837", "1 Example
 
 /**
  * Deploy self-check of customers-api (the api-selfcheck step, run as the
- * customers-api account): every preview query against the real tables, the
- * admin tables created, an access-log row written and read back on a scratch
- * table (then dropped), and the access list readable. Logs pass/fail per step
+ * customers-api account): every preview, search, page, notes, removal and
+ * aid query against the real tables, the admin tables created (and given
+ * new columns), every write (access log, notes and their versions,
+ * removals and undos, aid rules) on _selfcheck_ scratch tables (then
+ * dropped), and the access list readable. Logs pass/fail per step
  * and counts only; never a row.
  */
 export async function apiSelfCheck(
@@ -99,6 +101,75 @@ export async function apiSelfCheck(
       if (!householdId) return d === null;
       log.info("api selfcheck household page", { members: d?.members.length ?? -1, activityRows: d?.activity.length ?? -1, seasons: d?.household.firstSeason != null });
       return d !== null && d.members.length > 0 && d.members.filter((m) => m.role === "camper").every((m) => m.emails.length === 0 && m.phones.length === 0);
+    }],
+    // PR 8: notes, removals and aid. Reads on the real tables; every write on
+    // the _selfcheck_ scratch tables. Counts only.
+    ["note_records_query", async () => {
+      const p = personId ? await crm.noteRecords("person", personId) : [];
+      const h = householdId ? await crm.noteRecords("household", householdId) : [];
+      const none = await crm.noteRecords("person", "p_0000000000000000");
+      log.info("api selfcheck note records", { personRecords: p?.length ?? -1, householdRecords: h?.length ?? -1 });
+      return p !== null && h !== null && none === null;
+    }],
+    ["notes_query", async () => {
+      const records = personId ? ((await crm.noteRecords("person", personId)) ?? []) : [];
+      const notes = await admin.listNotes({ kind: "person", id: personId ?? "p_0000000000000000", records });
+      log.info("api selfcheck notes", { notes: notes.length });
+      return Array.isArray(notes);
+    }],
+    ["notes_card_or_ssn_count", async () => {
+      const n = await admin.countSensitiveNotes();
+      log.info("api selfcheck notes that look like a card number or ssn", { notes: n });
+      return n >= 0;
+    }],
+    ["notes_round_trip", async () => {
+      const t = { kind: "person" as const, id: "p_00000000000000aa", records: ["fareharbor:selfcheck:probe-1"] };
+      await scratch.addNote(t, "n_00000000000000aa", "selfcheck note", "selfcheck@example.com");
+      // Followed through its source record after a re-match gave the person a new id.
+      const moved = await scratch.listNotes({ ...t, id: "p_00000000000000bb" });
+      const edited = await scratch.editNote("n_00000000000000aa", "selfcheck note, edited", "selfcheck@example.com");
+      const after = await scratch.listNotes(t);
+      const deleted = await scratch.deleteNote("n_00000000000000aa");
+      await scratch.addNote(t, "n_00000000000000cc", "selfcheck note 2", "selfcheck@example.com");
+      const forPerson = await scratch.deleteNotesFor({ ...t, id: "p_00000000000000bb" });
+      const left = await scratch.listNotes(t);
+      const sensitive = await scratch.countSensitiveNotes();
+      return moved.length === 1 && edited && after[0]?.body === "selfcheck note, edited" && after[0]?.versions.length === 1 && after[0]?.versions[0]?.body === "selfcheck note"
+        && deleted && forPerson === 1 && left.length === 0 && sensitive === 0;
+    }],
+    ["removal_info_query", async () => {
+      const r = await crm.removalInfo(personId ?? "p_0000000000000000");
+      if (!personId) return r === null;
+      log.info("api selfcheck removal info", { records: r?.records.length ?? -1, emails: r?.emails.length ?? -1, phones: r?.phones.length ?? -1, shared: r ? [...r.emails, ...r.phones].filter((x) => x.others > 0).length : -1 });
+      return r !== null && r.records.length > 0;
+    }],
+    ["removals_query", async () => {
+      const [list, ids] = await Promise.all([admin.listRemovals(), admin.removedPersonIds()]);
+      log.info("api selfcheck removals", { removals: list.length, people: ids.length });
+      return Array.isArray(list) && Array.isArray(ids);
+    }],
+    ["removals_round_trip", async () => {
+      await scratch.addRemoval({
+        removalId: "r_00000000000000aa", personId: "p_00000000000000aa", by: "selfcheck@example.com", reason: "duplicate_or_test", sources: ["fareharbor"],
+        rows: [{ hash: "selfcheck-person", kind: "person" }, { hash: "selfcheck-source", kind: "source" }, { hash: "selfcheck-email", kind: "email" }],
+      });
+      const list = await scratch.listRemovals();
+      const ids = await scratch.removedPersonIds();
+      const undone = await scratch.undoRemoval("r_00000000000000aa", "selfcheck@example.com");
+      const after = await scratch.listRemovals();
+      const r = list[0];
+      return list.length === 1 && r?.identifiers === 2 && r.reason === "duplicate_or_test" && r.sources.join() === "fareharbor" && ids.join() === "p_00000000000000aa" && undone && after.length === 0;
+    }],
+    ["aid_queries", async () => {
+      const [cand, rules, rows] = await Promise.all([crm.aidCandidates(), admin.getAidRules(), crm.householdAid(householdId ?? "h_0000000000000000")]);
+      log.info("api selfcheck aid", { candidates: cand.candidates.length, built: cand.builtAt !== null, rules: rules.length, householdRows: rows.length });
+      return cand.builtAt !== null && Array.isArray(rules) && rows.every((x) => x.amount >= 0);
+    }],
+    ["aid_rules_round_trip", async () => {
+      await scratch.setAidRules([{ kind: "category", value: "Selfcheck" }, { kind: "item", value: "Selfcheck Item" }], "selfcheck@example.com");
+      const got = await scratch.getAidRules();
+      await scratch.setAidRules([], "selfcheck@example.com");
+      return JSON.stringify(got) === JSON.stringify([{ kind: "category", value: "Selfcheck" }, { kind: "item", value: "Selfcheck Item" }]) && (await scratch.getAidRules()).length === 0;
     }],
     ["access_log_round_trip", async () => {
       await scratch.ensureTables();

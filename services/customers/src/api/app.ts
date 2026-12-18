@@ -1,9 +1,29 @@
+import { randomBytes } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
-import { customerAccessListSchema, isPreviewView, KEPT_APART_REASON_LABELS, type CrmSearchResponse, type CustomerAccessResponse, type CustomersMeResponse } from "@dash/shared";
+import {
+  aidRulesSchema,
+  customerAccessListSchema,
+  isPreviewView,
+  isRemovalReason,
+  KEPT_APART_REASON_LABELS,
+  NOTE_MAX_LENGTH,
+  type AidSettingsResponse,
+  type CrmAidResponse,
+  type CrmNotesResponse,
+  type CrmRemovalsResponse,
+  type CrmRemoveResponse,
+  type CrmSearchResponse,
+  type CustomerAccessResponse,
+  type CustomersMeResponse,
+  type NoteTargetKind,
+} from "@dash/shared";
 import type { Logger } from "../log.js";
 import { parseSearch } from "../match/search.js";
+import { emailRemovalHash, phoneRemovalHash, sourceRemovalHash } from "../removal.js";
+import { keyedHash } from "../keyedHash.js";
+import type { ContactSource } from "../types.js";
 import { cleanAccessList, identify, requireLevel, type AccessListStore, type AuthDeps } from "./access.js";
-import { isHouseholdId, isPersonId, type AdminStore, type CrmStore, type PreviewStore } from "./store.js";
+import { isHouseholdId, isPersonId, type AdminStore, type CrmStore, type NoteTarget, type PreviewStore, type RemovalWrite } from "./store.js";
 
 export interface CustomersApiOptions {
   /** null: no sign-in (local development only; refused on Cloud Run). */
@@ -15,11 +35,45 @@ export interface CustomersApiOptions {
   crm: CrmStore;
   admin: AdminStore;
   log: Logger;
+  /** The pseudonymization key, for removal hashes (PR 8). Read only when someone removes a person. */
+  hashKey: () => Promise<string | undefined>;
 }
 
 /** Every route lives under /customers-api, the path Firebase Hosting sends here. */
 export const BASE = "/customers-api";
 const MAX_PAGE = 2000;
+
+export const isNoteId = (id: string) => /^n_[0-9a-f]{16}$/.test(id);
+export const isRemovalId = (id: string) => /^r_[0-9a-f]{16}$/.test(id);
+const newId = (prefix: string) => `${prefix}_${randomBytes(8).toString("hex")}`;
+
+/**
+ * An error from a route that handles note text: logged by its type only, so
+ * no message (which could quote the text) reaches the logs.
+ */
+class QuietError extends Error {
+  constructor(cause: unknown) {
+    super("note or removal request failed");
+    this.name = cause instanceof Error && /^[A-Za-z]{1,40}$/.test(cause.name) ? cause.name : "Error";
+  }
+}
+type Handler = (req: Request, res: Response) => Promise<void>;
+const quiet = (fn: Handler) => async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    await fn(req, res);
+  } catch (err) {
+    next(new QuietError(err));
+  }
+};
+
+/** A note's text: trimmed, not empty, at most NOTE_MAX_LENGTH characters. */
+export function cleanNote(v: unknown): { ok: true; body: string } | { ok: false; error: string } {
+  if (typeof v !== "string") return { ok: false, error: "Send the note as text" };
+  const body = v.replace(/\r\n?/g, "\n").trim();
+  if (!body) return { ok: false, error: "The note is empty" };
+  if (body.length > NOTE_MAX_LENGTH) return { ok: false, error: `Notes are at most ${NOTE_MAX_LENGTH.toLocaleString("en-US")} characters` };
+  return { ok: true, body };
+}
 
 /**
  * The customers-api service (CUSTOMER_DATABASE.md 3.2 and 10). Every search,
@@ -90,6 +144,168 @@ export function createCustomersApi(opts: CustomersApiOptions) {
       return;
     }
     res.json(out);
+  });
+
+  const sensitive = requireLevel("sensitive");
+
+  // ---- Notes (PR 8): sensitive level only, never in the page replies. ----
+  const target = async (req: Request): Promise<NoteTarget | null> => {
+    const kind = String(req.params.kind) as NoteTargetKind;
+    const id = String(req.params.id);
+    if (!((kind === "person" && isPersonId(id)) || (kind === "household" && isHouseholdId(id)))) return null;
+    const records = await opts.crm.noteRecords(kind, id);
+    return records ? { kind, id, records } : null;
+  };
+
+  api.get("/notes/:kind/:id", sensitive, quiet(async (req, res) => {
+    const t = await target(req);
+    if (!t) {
+      res.status(404).json({ error: "No such person or household" });
+      return;
+    }
+    const notes = await opts.admin.listNotes(t);
+    await logged(req, "notes_open", t.id, notes.length);
+    const body: CrmNotesResponse = { notes };
+    res.json(body);
+  }));
+
+  api.post("/notes/:kind/:id", sensitive, quiet(async (req, res) => {
+    const note = cleanNote((req.body as { body?: unknown } | undefined)?.body);
+    if (!note.ok) {
+      res.status(400).json({ error: note.error });
+      return;
+    }
+    const t = await target(req);
+    if (!t) {
+      res.status(404).json({ error: "No such person or household" });
+      return;
+    }
+    const noteId = newId("n");
+    await logged(req, "note_add", noteId, 1);
+    await opts.admin.addNote(t, noteId, note.body, req.customerViewer!.email);
+    res.status(201).json({ noteId });
+  }));
+
+  api.put("/notes/:noteId", sensitive, quiet(async (req, res) => {
+    const noteId = String(req.params.noteId);
+    const note = cleanNote((req.body as { body?: unknown } | undefined)?.body);
+    if (!isNoteId(noteId) || !note.ok) {
+      res.status(400).json({ error: note.ok ? "No such note" : note.error });
+      return;
+    }
+    await logged(req, "note_edit", noteId, 1);
+    if (!(await opts.admin.editNote(noteId, note.body, req.customerViewer!.email))) {
+      res.status(404).json({ error: "No such note" });
+      return;
+    }
+    res.json({ noteId });
+  }));
+
+  api.delete("/notes/:noteId", sensitive, quiet(async (req, res) => {
+    const noteId = String(req.params.noteId);
+    if (!isNoteId(noteId)) {
+      res.status(404).json({ error: "No such note" });
+      return;
+    }
+    await logged(req, "note_delete", noteId, 1);
+    if (!(await opts.admin.deleteNote(noteId))) {
+      res.status(404).json({ error: "No such note" });
+      return;
+    }
+    res.json({ noteId });
+  }));
+
+  // ---- Financial aid (PR 8): sensitive level; never a filter, never exported. ----
+  api.get("/household/:id/aid", sensitive, async (req, res) => {
+    const id = String(req.params.id);
+    if (!isHouseholdId(id)) {
+      res.status(404).json({ error: "No such household" });
+      return;
+    }
+    const rows = await opts.crm.householdAid(id);
+    await logged(req, "aid_view", id, rows.length);
+    const body: CrmAidResponse = { rows };
+    res.json(body);
+  });
+
+  api.get("/settings/aid", admin, async (req, res) => {
+    const [cand, rules] = await Promise.all([opts.crm.aidCandidates(), opts.admin.getAidRules()]);
+    await logged(req, "aid_settings", null, cand.candidates.length);
+    const body: AidSettingsResponse = { builtAt: cand.builtAt, candidates: cand.candidates, rules };
+    res.json(body);
+  });
+
+  api.put("/settings/aid", admin, async (req, res) => {
+    const parsed = aidRulesSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Send rules as a list of { kind: category or item, value }" });
+      return;
+    }
+    const seen = new Set<string>();
+    const rules = parsed.data.rules.filter((r) => !seen.has(`${r.kind}|${r.value}`) && seen.add(`${r.kind}|${r.value}`));
+    await logged(req, "aid_rules_update", null, rules.length);
+    await opts.admin.setAidRules(rules, req.customerViewer!.email);
+    res.json({ rules });
+  });
+
+  // ---- Remove and undo (PR 8): admins. Keyed hashes only, never contact details. ----
+  api.post("/person/:id/remove", admin, quiet(async (req, res) => {
+    const id = String(req.params.id);
+    const reason = (req.body as { reason?: unknown } | undefined)?.reason;
+    if (!isRemovalReason(reason)) {
+      res.status(400).json({ error: "Choose a reason from the list" });
+      return;
+    }
+    const info = isPersonId(id) ? await opts.crm.removalInfo(id) : null;
+    if (!info) {
+      res.status(404).json({ error: "No such person" });
+      return;
+    }
+    const key = await opts.hashKey();
+    if (!key) throw new Error("the pseudonymization key isn't readable");
+    // Emails and phones another person also has are left out (decided in
+    // PR 8): hashing a shared family email or home phone would remove the
+    // other parent too, and a duplicate record would take the real person.
+    const rows: RemovalWrite["rows"] = [{ hash: keyedHash(`person|${id}`, key), kind: "person" }];
+    for (const r of info.records) {
+      const at = r.indexOf(":");
+      rows.push({ hash: sourceRemovalHash(r.slice(0, at) as ContactSource, r.slice(at + 1), key), kind: "source" });
+    }
+    let skippedShared = 0;
+    for (const [list, kind, hash] of [[info.emails, "email", emailRemovalHash], [info.phones, "phone", phoneRemovalHash]] as const) {
+      for (const x of list) {
+        const h = x.others === 0 ? hash(x.value, key) : null;
+        if (h) rows.push({ hash: h, kind });
+        else skippedShared++;
+      }
+    }
+    const removalId = newId("r");
+    await logged(req, "remove", removalId, rows.length - 1);
+    await opts.admin.addRemoval({ removalId, personId: id, by: req.customerViewer!.email, reason, sources: info.sources, rows });
+    const notesDeleted = await opts.admin.deleteNotesFor({ kind: "person", id, records: info.records });
+    const body: CrmRemoveResponse = { removalId, sources: info.sources, identifiers: rows.length - 1, skippedShared, notesDeleted };
+    res.json(body);
+  }));
+
+  api.get("/removals", admin, async (req, res) => {
+    const removals = await opts.admin.listRemovals();
+    await logged(req, "removals_list", null, removals.length);
+    const body: CrmRemovalsResponse = { removals };
+    res.json(body);
+  });
+
+  api.post("/removals/:id/undo", admin, async (req, res) => {
+    const id = String(req.params.id);
+    if (!isRemovalId(id)) {
+      res.status(404).json({ error: "No such removal" });
+      return;
+    }
+    await logged(req, "remove_undo", id, 1);
+    if (!(await opts.admin.undoRemoval(id, req.customerViewer!.email))) {
+      res.status(404).json({ error: "No such removal" });
+      return;
+    }
+    res.json({ removalId: id });
   });
 
   api.get("/preview/summary", admin, async (req, res) => {
@@ -163,6 +379,11 @@ export function createCustomersApi(opts: CustomersApiOptions) {
   });
   // Errors are logged scrubbed (log.ts) and never echoed to the browser.
   api.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    // A body that isn't JSON: its parser's message can quote the body (a note's text).
+    if ((err as { type?: unknown } | null)?.type === "entity.parse.failed") {
+      if (!res.headersSent) res.status(400).json({ error: "Send JSON" });
+      return;
+    }
     opts.log.error("request failed", err, { route: req.route?.path ? String(req.route.path).replace(/[^a-z/:_]/g, "").replace(/\//g, ".").replace(/^\./, "") || "unknown" : "unknown" });
     if (!res.headersSent) res.status(500).json({ error: "Something went wrong; try again in a minute" });
   });

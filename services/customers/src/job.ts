@@ -3,7 +3,7 @@ import { makeLogger, type Logger } from "./log.js";
 import { BigQueryBuildStore } from "./match/bigqueryBuildStore.js";
 import { buildSelfCheck, runBuild } from "./match/run.js";
 import { SecretManagerStore, type SecretStore } from "./secrets.js";
-import { CampminderContacts, checkContactsSheet, type SheetReader } from "./sources/campminder.js";
+import { CampminderContacts, checkContactsSheet, HASH_KEY as CAMPMINDER_HASH_KEY, type SheetReader } from "./sources/campminder.js";
 import { FareharborContacts } from "./sources/fareharbor.js";
 import type { ContactStore } from "./store.js";
 import type { ContactRecord } from "./types.js";
@@ -52,6 +52,10 @@ export async function selfCheck(store: ContactStore, log: Logger, sheet?: { secr
       return (await store.getCursor("selfcheck:cursor")) === value;
     }],
     ["removals_readable", async () => Array.isArray(await store.removalHashes())],
+    ["removal_undos_readable", async () => {
+      const t = await store.latestUndo();
+      return t === null || !Number.isNaN(Date.parse(t));
+    }],
   ];
   if (sheet) {
     checks.push(["campminder_sheet_readable", async () => {
@@ -93,6 +97,7 @@ export async function fareharborSurvey(secrets: SecretStore, store: ContactStore
 }
 
 const LOCK_KEY = "lock:ingest";
+const UNDO_SEEN_KEY = "removals:undo_seen";
 /** Longer than a run can last (Cloud Run stops it at 30 minutes). */
 const LOCK_MS = 35 * 60_000;
 
@@ -118,17 +123,27 @@ export async function ingest(secrets: SecretStore, store: ContactStore, log: Log
   await store.setCursor(LOCK_KEY, new Date().toISOString());
   let ok = true;
   try {
+    // An undone removal (PR 8): the person's records were deleted here, so
+    // the sources are read again in full (Campminder now, FareHarbor's full read).
+    const undoneAt = await store.latestUndo();
+    const undoSeen = await store.getCursor(UNDO_SEEN_KEY);
+    const newUndo = !!undoneAt && (!undoSeen || Date.parse(undoSeen) < Date.parse(undoneAt));
+    if (newUndo) {
+      await store.setCursor(CAMPMINDER_HASH_KEY, "");
+      log.info("removal undone", { status: "rereading" });
+    }
     // Campminder first: one sheet read, quick; FareHarbor can use the rest of the run.
     try {
       const cm = await new CampminderContacts({ secrets, store, log, pseudonymizationKey: key, reader: opts.sheetReader }).run();
       log.info("contacts ingested", { source: "campminder", status: cm.status, ...cm.counts });
       if (cm.status === "not_connected") log.warn("campminder contacts not connected", { source: "campminder" });
+      if (newUndo && cm.status !== "too_few") await store.setCursor(UNDO_SEEN_KEY, undoneAt);
     } catch (err) {
       log.error("contacts ingest failed", err, { source: "campminder" });
       ok = false;
     }
     try {
-      const fh = await new FareharborContacts({ secrets, store, log, pseudonymizationKey: key, fetchImpl: opts.fetchImpl }).run();
+      const fh = await new FareharborContacts({ secrets, store, log, pseudonymizationKey: key, fetchImpl: opts.fetchImpl, fullReadAfter: undoneAt }).run();
       log.info("contacts ingested", { source: "fareharbor", status: fh.status, ...fh.counts });
     } catch (err) {
       log.error("contacts ingest failed", err, { source: "fareharbor" });

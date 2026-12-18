@@ -189,6 +189,13 @@ export class BigQueryContactStore implements ContactStore {
     const rows = await this.query(`SELECT DISTINCT \`hash\` AS h FROM \`${this.adminDataset}.removals\` WHERE \`hash\` IS NOT NULL`);
     return rows.map((r) => String(r.h));
   }
+
+  async latestUndo() {
+    const [exists] = await this.bq.dataset(this.adminDataset).table("removal_undos").exists();
+    if (!exists) return null;
+    const rows = await this.query(`SELECT FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%SZ', MAX(undone_at)) AS t FROM \`${this.adminDataset}.removal_undos\``);
+    return typeof rows[0]?.t === "string" ? rows[0].t : null;
+  }
 }
 
 /** BigQuery's "Exceeded rate limits" / rateLimitExceeded errors, which pass after a short wait. */
