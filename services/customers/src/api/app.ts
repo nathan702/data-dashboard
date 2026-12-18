@@ -7,6 +7,9 @@ import {
   type CrmHubspotSettingsResponse,
   customerAccessListSchema,
   isPreviewView,
+  HUBSPOT_PREVIEW_VIEWS,
+  type HubspotPreviewView,
+  type CrmHubspotPreviewResponse,
   isRemovalReason,
   KEPT_APART_REASON_LABELS,
   NOTE_MAX_LENGTH,
@@ -442,6 +445,31 @@ export function createCustomersApi(opts: CustomersApiOptions) {
       return;
     }
     res.json(out);
+  });
+
+  // Match preview → HubSpot (PR 10b, admins): what HubSpot changes, and the switch.
+  api.get("/preview/hubspot", admin, async (req, res) => {
+    const view = typeof req.query.view === "string" && req.query.view ? req.query.view : "joins_person";
+    const page = Number(req.query.page ?? 1);
+    if (!(HUBSPOT_PREVIEW_VIEWS as readonly string[]).includes(view) || !Number.isInteger(page) || page < 1 || page > MAX_PAGE) {
+      res.status(400).json({ error: "Unknown view or page" });
+      return;
+    }
+    const [out, sw] = await Promise.all([opts.preview.hubspotPreview(view as HubspotPreviewView, page), opts.admin.getHubspotSwitch()]);
+    await logged(req, "hubspot_preview", view, out.items.length);
+    const body: CrmHubspotPreviewResponse = { ...out, switch: sw };
+    res.json(body);
+  });
+
+  api.put("/preview/hubspot/switch", admin, async (req, res) => {
+    const on = (req.body as { on?: unknown } | undefined)?.on;
+    if (typeof on !== "boolean") {
+      res.status(400).json({ error: "Send on: true or false" });
+      return;
+    }
+    await logged(req, "hubspot_switch", on ? "on" : "off", 1);
+    await opts.admin.setHubspotSwitch(on, req.customerViewer!.email);
+    res.json(await opts.admin.getHubspotSwitch());
   });
 
   // Access → Access log (admins): who opened what, never contact details or search text.

@@ -114,8 +114,8 @@ export function CustomersHome() {
   const s = stats(data?.stats ?? []);
   const sources = s.dims("records").map((r) => r.dimension);
   const overlaps = s.dims("overlap_people").filter((r) => r.value > 0);
-  const personRules = ["email", "phone_name", "address_name"];
-  const householdRules = ["household_address", "household_phone", "household_email"];
+  const personRules = ["email", "phone_name", "address_name", "child_camper"];
+  const householdRules = ["household_parent", "household_address", "household_phone", "household_email"];
   const reasons = s.dims("blocked_reasons");
   return (
     <Page title="Match preview" note={data?.builtAt ? `Built ${timeAgo(data.builtAt)}. The build runs every hour at :25 when something changed.` : undefined}>
@@ -141,6 +141,13 @@ export function CustomersHome() {
               {(s.get("id_changes", "person") > 0 || s.get("id_changes", "household") > 0) && (
                 <> This build changed the ids of {plural(s.get("id_changes", "person"), "person", "people")} and {plural(s.get("id_changes", "household"), "household")}.</>
               )}
+            </p>
+          </section>
+
+          <section className="card">
+            <p style={{ margin: 0 }}>
+              {sources.includes("hubspot") ? "HubSpot is in this build." : "HubSpot isn't in this build yet."}{" "}
+              <Link to="/crm/preview/hubspot">See what HubSpot changes, and turn it on or off →</Link>
             </p>
           </section>
 
@@ -187,7 +194,7 @@ export function CustomersHome() {
 
 // ---- Lists ----
 
-function Pager({ page, pageSize, total, onPage }: { page: number; pageSize: number; total: number; onPage(p: number): void }) {
+export function Pager({ page, pageSize, total, onPage }: { page: number; pageSize: number; total: number; onPage(p: number): void }) {
   const last = Math.max(1, Math.ceil(total / pageSize));
   const from = total === 0 ? 0 : (page - 1) * pageSize + 1;
   return (

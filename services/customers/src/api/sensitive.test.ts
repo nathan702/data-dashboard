@@ -24,6 +24,13 @@ const VIEWER = "viewer@calleva.org";
 const KEY = "k".repeat(40);
 const google = (email: string): VerifiedToken => ({ email, email_verified: true, firebase: { sign_in_provider: "google.com" } });
 const AID_RULES = [{ kind: "category" as const, value: "Financial Aid" }];
+/**
+ * Whether `text` carries `word` as a whole word. A plain substring check fails
+ * now and then: "Ada" (a made-up name) is spelled in hex letters and turns up
+ * inside random ids such as a removal's r_… (about 1 run in 300).
+ */
+const hasWord = (text: string, word: string) =>
+  new RegExp(`(^|[^a-z0-9])${word.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z0-9]|$)`).test(text.toLowerCase());
 /** Words no log line may carry: a note's text. */
 const NOTE_TEXT = "prefers pickup by grandmother wednesdays";
 
@@ -70,6 +77,15 @@ function setup(build = twoHomes()) {
   const household = (record: string) => previous.get(record)!.householdIds[0]!;
   return { app, api, admin, crm, lines, previous, person, household, build };
 }
+
+describe("the privacy checks of these tests", () => {
+  it("find a name as a word, not inside a random hex id", () => {
+    expect(hasWord('{"removalId":"r_9adaf0c3e1b2d4a5","who":"Ada"}', "Ada")).toBe(true);
+    expect(hasWord('{"removalId":"r_9adaf0c3e1b2d4a5"}', "Ada")).toBe(false);
+    expect(hasWord("phone (202) 555-0101", "(202) 555-0101")).toBe(true);
+    expect(hasWord("called 2025550101 today", "2025550101")).toBe(true);
+  });
+});
 
 describe("who gets notes and financial aid", () => {
   it("only sensitive people and admins; viewers get 403, never the data", async () => {
@@ -207,7 +223,7 @@ describe("notes", () => {
     const all = lines.join("\n").toLowerCase();
     expect(all).toMatch(/request failed/);
     for (const word of NOTE_TEXT.split(" ").filter((w) => w.length > 3)) expect(all).not.toContain(word);
-    for (const secret of demoSecrets()) expect(all).not.toContain(secret.toLowerCase());
+    for (const secret of demoSecrets()) expect(hasWord(all, secret), secret).toBe(false);
   });
 
   it("counts notes and earlier versions that look like a card number or SSN", async () => {
@@ -306,7 +322,7 @@ describe("remove and undo", () => {
     expect(((await api.get(`/household/${h}`)).body as CrmHouseholdDetail).members.map((m) => m.firstName)).toEqual(["Thomas", "Juniper"]);
     expect(admin.notes.map((n) => n.noteId)).toEqual([keep]);
     const stored = JSON.stringify(admin.removals).toLowerCase();
-    for (const secret of demoSecrets()) expect(stored).not.toContain(secret.toLowerCase());
+    for (const secret of demoSecrets()) expect(hasWord(stored, secret), secret).toBe(false);
     expect(admin.removals.filter((r) => r.kind === "person")).toEqual([expect.objectContaining({ personId: p, reason: "requested", sources: ["campminder", "fareharbor"] })]);
     expect((await api.post(`/person/${p}/remove`, { reason: "requested" })).status).toBe(404);
   });

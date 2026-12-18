@@ -74,7 +74,7 @@ export async function checkSnapshot(
     return false;
   }
   const removed = new Set(await deps.admin.removedPersonIds());
-  const mem = new MemoryCrmStore(data.build, data.activity, data.aid, () => removed, data.builtAt, data.details);
+  const mem = new MemoryCrmStore(data.build, data.activity, data.aid, () => removed, data.builtAt, data.details, data.hubspot);
   const loadMs = Date.now() - started;
   global.gc?.();
   log.info("api selfcheck memory copy", { loadMs, heapMb: Math.round((process.memoryUsage().heapUsed - heapBefore) / 1e6), ...data.rows });
@@ -100,6 +100,8 @@ export async function checkSnapshot(
   ok &&= searches.length > 0 && sameSearches === searches.length;
 
   const { personId, householdId } = ids;
+  // PR 10b: someone with a HubSpot section, once HubSpot is on (picked from the copy, never logged).
+  const hubspotPerson = data.hubspot[0]?.personId ?? null;
   const pages: Array<[string, () => Promise<[object | null, object | null]>]> = [
     ["person", async () => (personId ? Promise.all([mem.personPage(personId), deps.crm.personPage(personId)]) : [null, null])],
     ["household", async () => (householdId ? Promise.all([mem.householdPage(householdId), deps.crm.householdPage(householdId)]) : [null, null])],
@@ -108,6 +110,7 @@ export async function checkSnapshot(
     ["household_aid", async () => (householdId ? Promise.all([mem.householdAid(householdId), deps.crm.householdAid(householdId)]).then(([a, b]) => [{ rows: a }, { rows: b }] as [object, object]) : [null, null])],
     ["removal_info", async () => (personId ? Promise.all([mem.removalInfo(personId), deps.crm.removalInfo(personId)]) : [null, null])],
     ["note_records", async () => (householdId ? Promise.all([mem.noteRecords("household", householdId), deps.crm.noteRecords("household", householdId)]).then(([a, b]) => [{ records: a }, { records: b }] as [object, object]) : [null, null])],
+    ["hubspot_person", async () => (hubspotPerson ? Promise.all([mem.personPage(hubspotPerson), deps.crm.personPage(hubspotPerson)]) : [null, null])],
     ["aid_candidates", async () => Promise.all([mem.aidCandidates(), deps.crm.aidCandidates()])],
     ["school_spellings", async () => Promise.all([mem.schoolSpellings(), deps.crm.schoolSpellings()]).then(([a, b]) => [{ rows: a }, { rows: b }] as [object, object])],
   ];

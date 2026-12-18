@@ -1,4 +1,4 @@
-import { PREVIEW_VIEWS } from "@dash/shared";
+import { HUBSPOT_PREVIEW_VIEWS, PREVIEW_VIEWS } from "@dash/shared";
 import type { Logger } from "../log.js";
 import { parseSearch, type ParsedSearch } from "../match/search.js";
 import type { AccessListStore } from "./access.js";
@@ -12,6 +12,7 @@ export const PREVIEW_TABLES = [
   "source_records", "people", "households", "household_members", "match_links", "match_stats", "match_guards",
   "search_keys", "person_activity", "household_activity", "aid_candidates", "household_aid",
   "camper_sessions", "person_bookings", "money_lines", "household_facts", "school_spellings",
+  "hubspot_preview", "hubspot_preview_items", "person_hubspot",
 ];
 
 /** One made-up search of each kind (and both name forms), so every search query runs on the real tables. */
@@ -195,6 +196,28 @@ export async function apiSelfCheck(
       await scratch.setHubspotSettings(probe, "selfcheck@example.com");
       const got = await scratch.getHubspotSettings();
       return JSON.stringify(got) === JSON.stringify(probe);
+    }],
+    // PR 10b: Match preview → HubSpot, every list, on the real tables; the switch read on the
+    // real table and written on scratch; a person page with a HubSpot section. Counts only.
+    ["hubspot_preview_queries", async () => {
+      const counts: Record<string, number> = {};
+      let builtWith: string | null = null;
+      for (const view of HUBSPOT_PREVIEW_VIEWS) {
+        const p = await preview.hubspotPreview(view, 1);
+        counts[view] = p.total;
+        builtWith = p.builtWith;
+        if (p.items.length > p.pageSize || p.total < p.items.length) return false;
+      }
+      const sw = await admin.getHubspotSwitch();
+      log.info("api selfcheck hubspot preview", { builtWith: builtWith ?? "none", switchOn: sw.on, ...counts });
+      return true;
+    }],
+    ["hubspot_switch_round_trip", async () => {
+      await scratch.setHubspotSwitch(true, "selfcheck@example.com");
+      const on = await scratch.getHubspotSwitch();
+      await scratch.setHubspotSwitch(false, "selfcheck@example.com");
+      const off = await scratch.getHubspotSwitch();
+      return on.on && on.setBy === "selfcheck@example.com" && !!on.setAt && !off.on;
     }],
     // PR 7b: full detail. Reads on the real tables; counts only.
     ["detail_queries", async () => {

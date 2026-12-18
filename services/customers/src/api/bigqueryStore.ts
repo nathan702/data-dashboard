@@ -4,6 +4,9 @@ import {
   type AidRule,
   type CrmHubspotCatalog,
   type CrmHubspotSettings,
+  type CrmHubspotSwitch,
+  HUBSPOT_PREVIEW_PAGE_SIZE,
+  type HubspotPreviewView,
   parseCrmHubspotSettings,
   CRM_SEARCH_LIMIT,
   type CrmAidRow,
@@ -48,6 +51,9 @@ import {
   type PreviewStore,
   type RemovalInfo,
   type RemovalWrite,
+  hubspotPreviewPage,
+  type HubspotPreviewPage,
+  toHubspotItems,
 } from "./store.js";
 
 type Row = Record<string, unknown>;
@@ -59,7 +65,7 @@ const QUICK_QUERIES = "JOB_CREATION_OPTIONAL" as const;
 type Params = Record<string, string | number | boolean | string[]>;
 // Parameter names avoid BigQuery's reserved words (LIMIT, ROWS, AT, HASH…).
 const TYPES: Record<string, string | string[]> = {
-  id: "STRING", page_limit: "INT64", page_offset: "INT64", reason: "STRING",
+  id: "STRING", page_limit: "INT64", page_offset: "INT64", reason: "STRING", item_kind: "STRING",
   key_value: "STRING", email_prefix: "STRING", first_names: ["STRING"], first_prefix: "STRING", last_name: "STRING", last_prefix: "BOOL", whole_last: "STRING",
 };
 /** customers_admin, where removals live (the API reads them to hide removed people at once). */
@@ -300,6 +306,35 @@ export class BigQueryPreviewStore implements PreviewStore {
       n: r.n == null ? null : num(r.n), readAt: str(r.read_at),
     })));
   }
+
+  /** PR 10b: Match preview → HubSpot, from what the build wrote; empty before a build has. */
+  async hubspotPreview(view: HubspotPreviewView, page: number): Promise<HubspotPreviewPage> {
+    if (!(await this.has("hubspot_preview", "hubspot_preview_items"))) return hubspotPreviewPage(null, null, view, page);
+    const items = this.t("hubspot_preview_items");
+    const [stats, counted, rows] = await Promise.all([
+      this.query(`SELECT metric, dimension, value, ${TS("built_at")} AS built_at FROM ${this.t("hubspot_preview")}`),
+      this.query(`SELECT COUNT(*) AS total FROM ${items} WHERE item_kind = @item_kind`, { item_kind: view }),
+      this.query(
+        `SELECT item_kind, rule, hubspot_ids, hubspot_name, hubspot_kind, person_id, person_name, household_id, household_label, n FROM ${items}
+         WHERE item_kind = @item_kind ORDER BY LOWER(IFNULL(hubspot_name, '')), IFNULL(hubspot_ids[SAFE_OFFSET(0)], '') LIMIT @page_limit OFFSET @page_offset`,
+        { item_kind: view, page_limit: HUBSPOT_PREVIEW_PAGE_SIZE, page_offset: (page - 1) * HUBSPOT_PREVIEW_PAGE_SIZE },
+      ),
+    ]);
+    const state = stats.find((r) => r.metric === "state");
+    return {
+      builtAt: stats.length ? str(stats[0]!.built_at) : null,
+      builtWith: state ? (state.dimension === "on" ? "on" : "off") : null,
+      stats: stats.filter((r) => r.metric !== "state").map((r) => ({ metric: String(r.metric), dimension: String(r.dimension), value: num(r.value) })),
+      view,
+      page,
+      pageSize: HUBSPOT_PREVIEW_PAGE_SIZE,
+      total: num(counted[0]?.total),
+      items: rows.map((r) => ({
+        kind: String(r.item_kind) as HubspotPreviewView, rule: str(r.rule), hubspotIds: arr(r.hubspot_ids), hubspotName: str(r.hubspot_name), hubspotKind: str(r.hubspot_kind),
+        personId: str(r.person_id), personName: str(r.person_name), householdId: str(r.household_id), householdLabel: str(r.household_label), n: r.n == null ? null : num(r.n),
+      })),
+    };
+  }
 }
 
 const activityRow = (r: Row): CrmActivityRow => ({
@@ -418,6 +453,9 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
         : Promise.resolve([] as Row[]),
       this.detail("person_id = @id", id),
     ]);
+    const hubspot = (await this.has("person_hubspot"))
+      ? await this.query(`SELECT item_kind, item_name, CAST(item_date AS STRING) AS item_day FROM ${this.t("person_hubspot")} WHERE person_id = @id`, { id })
+      : [];
     const p = people[0];
     if (!p) return null;
     const camper = p.kind === "camper";
@@ -430,6 +468,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
       households: households.map((h) => ({ ...householdRef(h), memberCount: num(h.member_count) })),
       activity: activity.map(activityRow),
       detail: { campminderStarts: {}, ...detail },
+      hubspot: toHubspotItems(hubspot.map((r) => ({ kind: String(r.item_kind), name: str(r.item_name), date: str(r.item_day) }))),
     };
   }
 
@@ -658,6 +697,8 @@ export const ADMIN_SCHEMAS: Record<string, TableField[]> = {
   aid_rules: [F("kind", "STRING", "REQUIRED"), F("value", "STRING", "REQUIRED"), F("set_by", "STRING"), F("set_at", "TIMESTAMP")],
   // Settings → HubSpot (PR 10): one row per save, the latest counts; the ingest reads it.
   hubspot_settings: [F("settings_json", "STRING", "REQUIRED"), F("set_by", "STRING"), F("set_at", "TIMESTAMP", "REQUIRED")],
+  // PR 10b: HubSpot in the customer database on or off, one row per change (read by the build).
+  hubspot_join: [F("turned_on", "BOOL", "REQUIRED"), F("set_by", "STRING"), F("set_at", "TIMESTAMP", "REQUIRED")],
 };
 /** The access log is kept a year (CUSTOMER_DATABASE.md 3.5): daily partitions that expire. */
 const ACCESS_LOG_DAYS = 366;
@@ -931,6 +972,21 @@ export class BigQueryAdminStore implements AdminStore {
       `INSERT INTO ${this.t("hubspot_settings")} (settings_json, set_by, set_at) VALUES (@settings_json, @by, CURRENT_TIMESTAMP())`,
       { settings_json: JSON.stringify(settings), by },
       { settings_json: "STRING", by: "STRING" },
+    );
+  }
+
+  // ---- PR 10b: HubSpot on or off ----
+  async getHubspotSwitch(): Promise<CrmHubspotSwitch> {
+    const rows = await this.q(`SELECT turned_on, set_by, ${TS("set_at")} AS set_at FROM ${this.t("hubspot_join")} ORDER BY set_at DESC LIMIT 1`);
+    const r = rows[0];
+    return r ? { on: r.turned_on === true, setBy: str(r.set_by), setAt: str(r.set_at) } : { on: false, setBy: null, setAt: null };
+  }
+
+  async setHubspotSwitch(on: boolean, by: string) {
+    await this.dml(
+      `INSERT INTO ${this.t("hubspot_join")} (turned_on, set_by, set_at) VALUES (@turned_on, @by, CURRENT_TIMESTAMP())`,
+      { turned_on: on, by },
+      { turned_on: "BOOL", by: "STRING" },
     );
   }
 

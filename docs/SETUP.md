@@ -439,8 +439,9 @@ page.
 section 11). The customer database reads every HubSpot contact each hour,
 with its **own** HubSpot key (the dashboard's deals-only key is untouched),
 keeping only name, email, phone, address, date added, Marketing OK?, birth
-year, job title (school contacts), company names and programs (deals). Until
-PR 10b turns it on, HubSpot isn't part of matching.
+year, job title (school contacts), company names and programs (deals).
+HubSpot joins matching only when an admin turns it on (step 5); until then
+the build only previews it.
 
 1. HubSpot → **Development** → **Keys → Service keys** → **Create service
    key**, named `Customer database`. **Add new scope** → tick only
@@ -467,6 +468,19 @@ PR 10b turns it on, HubSpot isn't part of matching.
    Signer Only"; the Marketing OK? property and which answers mean yes and
    no; the birth date property once HubSpot has one; job title; and the
    program date. Save. The next ingest uses them.
+5. After the next ingest and build, open **CRM → Match preview → HubSpot**.
+   It shows, without changing anything yet, what HubSpot would change: how
+   many HubSpot people join someone already here (and by which rule,
+   including waiver children who are Campminder campers), how many are new,
+   which households gain people or are new, the parent/child links used and
+   not used (a parent labelled for more than 10 children, more than 3 last
+   names), and links that look backwards (a "parent" who is a camper or born
+   after the "child"). If most links look backwards, change "Label
+   describes" on Settings → HubSpot and wait for the next ingest and build.
+   Check the lists, then press **Turn HubSpot on**: the next build (:25)
+   puts HubSpot's people in the customer database, and person pages get a
+   HubSpot tab (programs, schools, waiver date). **Turn HubSpot off** takes
+   them out again at the next build; everyone else keeps their ids.
 
 How the last HubSpot reads went (prints counts only):
 
@@ -478,6 +492,12 @@ What's stored (prints counts only):
 
 ```bash
 bq query --use_legacy_sql=false --format=json 'SELECT (SELECT COUNT(*) FROM raw_contacts.hubspot) AS contacts, (SELECT COUNTIF(kind = "participant") FROM raw_contacts.hubspot) AS participants, (SELECT COUNTIF(kind = "guardian") FROM raw_contacts.hubspot) AS parents, (SELECT COUNTIF(kind = "org_contact") FROM raw_contacts.hubspot) AS school_contacts, (SELECT COUNTIF(email_consent = FALSE) FROM raw_contacts.hubspot) AS marketing_no, (SELECT COUNT(*) FROM raw_contacts.hubspot_programs) AS programs, (SELECT COUNT(*) FROM raw_contacts.hubspot_companies) AS companies, (SELECT COUNTIF(relation = "parent_of") FROM raw_contacts.hubspot_links) AS parent_links, (SELECT COUNT(*) FROM customers.hubspot_catalog) AS catalog_rows' | jq -r '.[0] | to_entries[] | "\(.key): \(.value | tostring)"'
+```
+
+What the last builds made of HubSpot (prints counts only):
+
+```bash
+gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="customers-build" AND jsonPayload.message="hubspot preview"' --limit=5 --format=json | jq -r '.[] | select(.jsonPayload != null) | .timestamp + "  " + (.jsonPayload | ["status=" + (.status | tostring), "hubspot=" + (.hubspotRecords | tostring), "joinExisting=" + (.joinExisting | tostring), "newPeople=" + (.newPeople | tostring), "newHouseholds=" + (.newHouseholds | tostring), "familyJoined=" + (.familyJoined | tostring), "guarded=" + (.familyGuarded | tostring), "refused=" + (.familyRefused | tostring), "looksBackwards=" + (.looksBackwards | tostring), "idsChanging=" + (.personIdsChanging | tostring)] | join("  "))'
 ```
 
 A run logs `hubspot contacts not connected` until the key is stored and

@@ -24,6 +24,9 @@ import type {
   PreviewPersonDetail,
   PreviewSummary,
   PreviewView,
+  CrmHubspotPreviewResponse,
+  CrmHubspotSwitch,
+  HubspotPreviewView,
 } from "@dash/shared";
 import { ApiError, call } from "./api";
 import { useAuth } from "./auth";
@@ -177,6 +180,21 @@ export function useSaveHubspotSettings() {
   return useMutation({
     mutationFn: async (settings: CrmHubspotSettings) => call<{ settings: CrmHubspotSettings }>(`${BASE}/settings/hubspot`, await getToken(), { method: "PUT", body: { settings } }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["customers", "hubspot-settings"] }),
+  });
+}
+
+/** PR 10b: Match preview → HubSpot, one list's page. */
+export function useHubspotPreview(view: HubspotPreviewView, page: number) {
+  const qs = new URLSearchParams({ view, page: String(page) });
+  return useCustomersApi<CrmHubspotPreviewResponse>(true, ["hubspot-preview", view, page], `/preview/hubspot?${qs}`);
+}
+
+export function useSetHubspotSwitch() {
+  const { getToken } = useAuth();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (on: boolean) => call<CrmHubspotSwitch>(`${BASE}/preview/hubspot/switch`, await getToken(), { method: "PUT", body: { on } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["customers", "hubspot-preview"] }),
   });
 }
 

@@ -1,9 +1,9 @@
 # Customer database + email sync (roadmap item 15): plan
 
 Status: **privacy design signed off (with the changes below); build plan
-agreed. Phases 1 and 2 built (through PR 8 and 7e); Phase 3 started: PR 10a
-(HubSpot ingestion and Settings) built, 10b (HubSpot preview and joining)
-next.**
+agreed. Phases 1 and 2 built (through PR 8 and 7e); Phase 3 started: PR 10
+(HubSpot: 10a ingestion and Settings, 10b preview and joining) built; the
+birth-date change next.**
 
 Decisions so far:
 - Per-person campaign history, free-text notes and financial aid status
@@ -935,11 +935,51 @@ planning and building (answers of 2026-12-18):
 - *You:* the key with the scopes above, stored with the `gcloud` command in
   SETUP.md, then `bash infra/setup.sh`; then choose the settings.
 
-**PR 10b · HubSpot preview, then joining** (next). Parent and child links
-as household links (a parent labelled for many children flagged as
-guarded); the preview of what HubSpot would change (who it joins, by which
-rule, new people, households), then **Turn on**; companies, programs and
-waivers on person pages (new tables in the memory copy).
+**PR 10b · HubSpot preview, then joining** (built). Decisions made while
+planning and building (answers of 2026-12-18):
+- *Parent/child links join households* (rule `household_parent`), whatever
+  the two last names, never past the 3-last-name limit, and before the
+  address, phone and email rules. A contact labelled parent of **more than
+  10** children (decided) is guarded: none of their links is used, and the
+  preview lists them.
+- *Waiver children who are campers* (decided): a HubSpot child or waiver
+  participant is one person with a Campminder camper (rule `child_camper`)
+  when the camper is in the Campminder household of the child's labelled
+  parent (or of someone sharing the child's email), the first names are
+  compatible (nicknames count: Sammy and Samuel), the last names match, and
+  the birth years are equal or one is missing; only when exactly one camper
+  fits. Merging other people by hand stays PR 9's (on hold).
+- *Preview, then switch:* every build makes the live build without HubSpot
+  and, when there are HubSpot contacts, a second one with them; the live
+  build is the second once an admin turns HubSpot on. Comparing the two
+  gives **Match preview → HubSpot** (`customers.hubspot_preview`, counts,
+  and `hubspot_preview_items`, at most 500 per list, names as in the rest of
+  the preview): HubSpot contacts by kind; people joining someone here (by
+  rule), new, or making two people here one; households gaining people,
+  new, or made one; family links used, already together, guarded, refused,
+  for a contact not stored, or looking backwards (the "parent" is a
+  Campminder camper, the "child" a Campminder parent, or born later: the
+  check of 10a's label-direction setting); ids here that would change.
+  The switch is `customers_admin.hubspot_join` (one row per change, who and
+  when; `GET /preview/hubspot`, `PUT /preview/hubspot/switch`, admins,
+  logged as `hubspot_preview` and `hubspot_switch`), read by the build,
+  whose fingerprint includes it and HubSpot's family links. Turning it off
+  takes HubSpot out at the next build. The build job has 4 GiB for the two
+  builds (it logs its heap).
+- *Person pages:* a HubSpot tab with programs (taken part, or "signed the
+  waiver for" by the Waiver Signer Only label), newest first, schools
+  (companies) and the waiver date (a waiver participant's date added to
+  HubSpot), and job title for school program contacts among the key facts.
+  `customers.person_hubspot`, rewritten every build like activity (empty
+  while HubSpot is off), is in the memory copy; viewers see it (decided).
+  Marketing OK? No already shows as "Unsubscribed" on the page.
+- *Self-check:* build, HubSpot's family links and switch read, the preview
+  of made-up families and the real person rows written to scratch tables
+  and counted; API, every preview list and the switch read on the real
+  tables, the switch written and read back on scratch, and the memory copy
+  compared with BigQuery for a person with a HubSpot section. `BUILD_VERSION`
+  6, so the first build after the deploy rebuilds.
+- *You:* check Match preview → HubSpot, then Turn HubSpot on.
 
 ### Session 6 — Shopify and Square (Phase 3)
 

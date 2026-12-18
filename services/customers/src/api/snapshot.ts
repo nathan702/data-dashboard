@@ -4,6 +4,7 @@ import type { ActivityResult } from "../match/activity.js";
 import type { AidResult } from "../match/aid.js";
 import type { BuildResult, HouseholdOut, MemberOut, PersonOut, SourceRecordOut } from "../match/build.js";
 import type { DetailResult } from "../match/details.js";
+import type { PersonHubspotItem } from "../match/hubspot.js";
 import type { ParsedSearch, SearchKey } from "../match/search.js";
 import type { ContactSource, PersonKind } from "../types.js";
 import { MemoryCrmStore, type AdminStore, type CrmStore } from "./store.js";
@@ -44,6 +45,8 @@ export const SNAPSHOT_TABLES: Record<string, string[]> = {
   money_lines: ["person_id", "season", "line_type", "category", "item", "session_name", "post_date", "amount_cents"],
   household_facts: ["household_id", "season", "lat", "lon", "distance_miles", "parent_occupations", "heard_about"],
   school_spellings: ["entered", "campers"],
+  // PR 10b: the person page's HubSpot section.
+  person_hubspot: ["person_id", "item_kind", "item_name", "item_date"],
 };
 
 /** Rows per tabledata.list call; calls run CONCURRENCY at a time. */
@@ -97,6 +100,7 @@ export interface SnapshotData {
   activity: ActivityResult;
   aid: AidResult;
   details: DetailResult;
+  hubspot: PersonHubspotItem[];
   rows: Record<string, number>;
 }
 
@@ -208,6 +212,9 @@ export async function loadSnapshot(source: SnapshotSource): Promise<SnapshotData
     schools: t.school_spellings!.map((r) => ({ entered: String(r.entered), campers: n0(r.campers) })).sort((a, b) => b.campers - a.campers || (a.entered < b.entered ? -1 : 1)),
     totals: { sessions: 0, bookings: 0, moneyLines: 0, moneyCents: 0, households: 0, householdsWithLocation: 0 },
   };
+  const hubspot: PersonHubspotItem[] = t.person_hubspot!.map((r) => ({
+    personId: String(r.person_id), itemKind: String(r.item_kind) as PersonHubspotItem["itemKind"], itemName: str(r.item_name), itemDate: str(r.item_date),
+  }));
   return {
     version,
     builtAt: isoSeconds(str(t.aid_candidates![0]?.built_at)) ?? version,
@@ -215,6 +222,7 @@ export async function loadSnapshot(source: SnapshotSource): Promise<SnapshotData
     activity,
     aid,
     details,
+    hubspot,
     rows: Object.fromEntries(names.map((n) => [n, t[n]!.length])),
   };
 }
@@ -291,7 +299,7 @@ export class LiveCrmStore implements CrmStore {
         this.log.info("crm copy", { status: "changed_while_loading", ms: Date.now() - started });
         return { state: "failed", ms: Date.now() - started, heapMb: heapMb() };
       }
-      const store = new MemoryCrmStore(data.build, data.activity, data.aid, () => this.removed, data.builtAt, data.details);
+      const store = new MemoryCrmStore(data.build, data.activity, data.aid, () => this.removed, data.builtAt, data.details, data.hubspot);
       this.copy = { store, version: data.version };
       const out: WarmResult = { state: "loaded", ms: Date.now() - started, heapMb: heapMb(), rows: data.rows };
       this.log.info("crm copy", { status: out.state, ms: out.ms, heapMb: out.heapMb, ...data.rows });

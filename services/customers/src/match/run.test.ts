@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEMO_CONTACTS, demoSecrets } from "../demo.js";
+import { DEMO_CONTACTS, DEMO_HUBSPOT, demoSecrets } from "../demo.js";
 import { makeLogger } from "../log.js";
 import { buildSelfCheck, runBuild } from "./run.js";
 import { demoMarts, MemoryBuildStore } from "./store.js";
@@ -38,7 +38,7 @@ describe("matching build job", () => {
     for (const secret of demoSecrets()) expect(all).not.toContain(secret);
   });
 
-  it("keeps HubSpot out of matching until its preview is turned on (PR 10b), and copies its lists", async () => {
+  it("keeps HubSpot out of matching until it is turned on, and copies its lists", async () => {
     const store = new MemoryBuildStore();
     store.records = DEMO_CONTACTS;
     store.hubspotCatalog = [{ kind: "contact_property", name: "contact_type" }];
@@ -48,6 +48,47 @@ describe("matching build job", () => {
     expect(store.written!.sourceRecords.some((r) => r.source === "hubspot")).toBe(false);
     expect(store.hubspotCatalogCopy).toEqual(store.hubspotCatalog);
     expect(lines.some((l) => /hubspot catalog copied.*"rows":1/.test(l))).toBe(true);
+  });
+
+  it("previews HubSpot while it's off, then joins it once turned on, keeping everyone else's ids", async () => {
+    const store = new MemoryBuildStore();
+    store.records = [...DEMO_CONTACTS, ...DEMO_HUBSPOT.records];
+    store.hubspotLinks = DEMO_HUBSPOT.links.concat(
+      DEMO_HUBSPOT.familyLinks.slice(2).map((l) => ({ contactId: l.parent.slice(8), toType: "contact" as const, toId: l.child.slice(8), relation: "parent_of" as const, labelIds: [] })),
+    );
+    store.hubspotCompanies = DEMO_HUBSPOT.companies;
+    store.hubspotPrograms = DEMO_HUBSPOT.programs;
+    const lines: string[] = [];
+    const log = makeLogger((l) => lines.push(l));
+    expect(await runBuild(store, log, KEY)).toBe(true);
+    const off = store.written!;
+    expect(off.sourceRecords.some((r) => r.source === "hubspot")).toBe(false);
+    const v = (metric: string, dimension: string) => store.hubspotPreview!.stats.find((s) => s.metric === metric && s.dimension === dimension)?.value;
+    expect(v("state", "off")).toBe(1);
+    expect(v("hubspot_records", "total")).toBe(DEMO_CONTACTS.filter((r) => r.source === "hubspot").length + DEMO_HUBSPOT.records.length);
+    expect(v("joined_by", "child_camper")).toBe(1); // Juni is the camper Juniper
+    expect(v("family_links", "guarded_parents")).toBe(1); // the teacher labelled for a class
+    expect(store.hubspotPreview!.items.some((i) => i.itemKind === "new_household" && i.hubspotIds.includes("hs-6101"))).toBe(true);
+    expect(store.hubspotPeople).toEqual([]); // nobody from HubSpot is in the live build yet
+    expect(lines.some((l) => /hubspot preview.*"status":"off"/.test(l))).toBe(true);
+
+    store.hubspotOn = true;
+    expect(await runBuild(store, log, KEY)).toBe(true);
+    const on = store.written!;
+    expect(on.sourceRecords.some((r) => r.source === "hubspot")).toBe(true);
+    const id = (w: typeof on, k: string) => w.sourceRecords.find((r) => `${r.source}:${r.sourceId}` === k)?.personId;
+    expect(id(on, "hubspot:hs-6002")).toBe(id(on, "campminder:person:1003"));
+    for (const r of off.sourceRecords.filter((x) => x.source === "fareharbor")) expect(id(on, `fareharbor:${r.sourceId}`)).toBe(r.personId);
+    const items = store.hubspotPeople!;
+    const juniper = id(on, "campminder:person:1003")!;
+    expect(items.filter((i) => i.personId === juniper).map((i) => i.itemKind).sort()).toEqual(["program", "waiver"]);
+    expect(items.some((i) => i.itemKind === "signer_only" && i.itemName === "Spring Pond Study")).toBe(true);
+    expect(items.some((i) => i.itemKind === "job_title" && i.itemName === "Science teacher")).toBe(true);
+    expect(items.some((i) => i.itemKind === "company")).toBe(true);
+    expect(v("state", "on")).toBe(1);
+
+    const all = lines.join("\n");
+    for (const secret of demoSecrets()) expect(all).not.toContain(secret);
   });
 
   it("reports a failure instead of crashing", async () => {
@@ -66,7 +107,7 @@ describe("build self-check", () => {
     const lines: string[] = [];
     expect(await buildSelfCheck(real, scratch, makeLogger((l) => lines.push(l)), KEY)).toBe(true);
     expect(scratch.dropped).toBe(true);
-    expect(lines.filter((l) => /"step"/.test(l))).toHaveLength(15);
+    expect(lines.filter((l) => /"step"/.test(l))).toHaveLength(19);
   });
 
   it("checks activity on scratch tables against the marts' own totals for the real build's records", async () => {

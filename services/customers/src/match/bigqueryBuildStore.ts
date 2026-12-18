@@ -8,18 +8,20 @@ import type { AidRule } from "@dash/shared";
 import type { ContactRecord, ContactSource } from "../types.js";
 import type { ActivityKey, ActivityResult, BookingActivityRow, CampActivityRow } from "./activity.js";
 import type { AidCreditRow, AidResult } from "./aid.js";
-import { DEFAULT_SETTINGS, type BuildResult, type MatchSettings, type PreviousIds } from "./build.js";
+import { DEFAULT_SETTINGS, type BuildResult, type FamilyLink, type MatchSettings, type PreviousIds } from "./build.js";
+import { familyLinksFrom, type HubspotFact, type HubspotPersonInput, type HubspotPreview, type PersonHubspotItem } from "./hubspot.js";
+import type { PersonKind } from "../types.js";
 import type { DetailMarts, DetailResult } from "./details.js";
 import type { ActivityTotals, AidTotals, BuildStore, DetailCounts } from "./store.js";
 import { cleanSchool } from "@dash/shared";
 
 /**
- * Sources read into matching. HubSpot (PR 10) is read into raw_contacts.hubspot
- * but kept out until its own preview is checked and turned on (PR 10b).
+ * Sources read into matching. HubSpot (PR 10b) is read every run: into the
+ * live build once an admin turns it on, otherwise only into its preview.
  */
-const SOURCES: ContactSource[] = ["campminder", "fareharbor", "shopify", "square"];
+const SOURCES: ContactSource[] = ["campminder", "fareharbor", "hubspot", "shopify", "square"];
 /** Bump when the matching rules change, so the next run rebuilds even if no source did. */
-export const BUILD_VERSION = "5";
+export const BUILD_VERSION = "6";
 
 const S = (name: string, type = "STRING", mode?: "REQUIRED" | "REPEATED"): TableField => ({ name, type, ...(mode ? { mode } : {}) });
 const ADDRESS = [S("address_line1"), S("address_line2"), S("city"), S("state"), S("zip")];
@@ -63,6 +65,13 @@ export const SCHEMAS: Record<string, TableField[]> = {
     S("parent_occupations", "STRING", "REPEATED"), S("heard_about"), S("built_at", "TIMESTAMP"),
   ],
   school_spellings: [S("entered", "STRING", "REQUIRED"), S("campers", "INT64"), S("built_at", "TIMESTAMP")],
+  // PR 10b: what HubSpot would change (counts, and the people, households and links to check), and the person page's HubSpot section.
+  hubspot_preview: [S("built_at", "TIMESTAMP"), S("metric"), S("dimension"), S("value", "INT64")],
+  hubspot_preview_items: [
+    S("item_kind", "STRING", "REQUIRED"), S("rule"), S("hubspot_ids", "STRING", "REPEATED"), S("hubspot_name"), S("hubspot_kind"), S("person_id"), S("person_name"),
+    S("household_id"), S("household_label"), S("n", "INT64"), S("built_at", "TIMESTAMP"),
+  ],
+  person_hubspot: [S("person_id", "STRING", "REQUIRED"), S("item_kind", "STRING", "REQUIRED"), S("item_name"), S("item_date", "DATE"), S("built_at", "TIMESTAMP")],
   // PR 10: HubSpot's lists for Settings → HubSpot, copied from raw_contacts (metadata and counts only).
   hubspot_catalog: [
     S("catalog_kind", "STRING", "REQUIRED"), S("name"), S("label"), S("field_type"), S("choice_values", "STRING", "REPEATED"), S("choice_labels", "STRING", "REPEATED"),
@@ -80,6 +89,7 @@ const REPLACED = new Set([
   "source_records", "people", "households", "household_members", "match_links", "match_guards", "build_state", "search_keys", "person_activity", "household_activity", "activity_keys",
   "aid_candidates", "household_aid", "aid_keys", "aid_rules_probe",
   "camper_sessions", "person_bookings", "money_lines", "household_facts", "school_spellings",
+  "hubspot_preview", "hubspot_preview_items", "person_hubspot",
 ]);
 
 const addr = (a: { line1: string | null; line2: string | null; city: string | null; state: string | null; zip: string | null } | null) => ({
@@ -155,11 +165,18 @@ export class BigQueryBuildStore implements BuildStore {
     );
     const rows = parts.length ? await this.query(parts.join(" UNION ALL ")) : [];
     const settings = await this.readSettings();
+    // HubSpot's family links and the switch (PR 10b) change the build too.
+    const links = (await this.exists(this.rawDataset, "hubspot_links"))
+      ? await this.query(
+          `SELECT COUNT(*) AS n, BIT_XOR(FARM_FINGERPRINT(CONCAT(contact_id, '|', IFNULL(to_id, '')))) AS x FROM \`${this.rawDataset}.hubspot_links\` WHERE relation = 'parent_of'`,
+        )
+      : [];
+    const hubspotOn = await this.readHubspotOn();
     // A removal (or its undo) rebuilds at once, before ingestion drops the records.
     const removals = (await this.exists(this.adminDataset, "removals"))
       ? await this.query(`SELECT COUNT(*) AS n, BIT_XOR(FARM_FINGERPRINT(\`hash\`)) AS x FROM \`${this.adminDataset}.removals\``)
       : [];
-    const text = JSON.stringify({ v: BUILD_VERSION, settings, removals: removals.map((r) => [String(r.n), String(r.x)]), rows: rows.map((r) => [r.t, String(r.n), String(r.x)]).sort() });
+    const text = JSON.stringify({ v: BUILD_VERSION, settings, hubspotOn, links: links.map((r) => [String(r.n), String(r.x)]), removals: removals.map((r) => [String(r.n), String(r.x)]), rows: rows.map((r) => [r.t, String(r.n), String(r.x)]).sort() });
     return createHash("sha256").update(text).digest("hex");
   }
 
@@ -197,6 +214,14 @@ export class BigQueryBuildStore implements BuildStore {
 
   private async load(name: string, rows: Record<string, unknown>[]) {
     const schema = SCHEMAS[name] ?? SCRATCH_SCHEMAS[name];
+    if (rows.length === 0) {
+      // Nothing to load (no HubSpot yet, say): an empty file isn't loaded; the table is created or emptied instead.
+      if (!REPLACED.has(name)) return;
+      const t = this.bq.dataset(this.outDataset).table(this.out(name));
+      if (!(await t.exists())[0]) await this.retrying(() => t.create({ schema: { fields: schema } }));
+      else await this.query(`TRUNCATE TABLE \`${this.outDataset}.${this.out(name)}\``);
+      return;
+    }
     const dir = await mkdtemp(join(tmpdir(), "build-"));
     try {
       const file = join(dir, "rows.json");
@@ -539,6 +564,68 @@ export class BigQueryBuildStore implements BuildStore {
       this.query(`SELECT (SELECT COUNT(*) FROM \`${this.rawDataset}.hubspot_catalog\`) AS source_rows, (SELECT COUNT(*) FROM \`${this.outDataset}.${this.out("hubspot_catalog")}\`) AS copied_rows`),
     ]);
     return { source: Number(rows[0]?.source_rows ?? 0), copied: Number(rows[0]?.copied_rows ?? 0) };
+  }
+
+  // ---- PR 10b: HubSpot ----
+
+  async readFamilyLinks(): Promise<FamilyLink[]> {
+    if (!(await this.exists(this.rawDataset, "hubspot_links"))) return [];
+    const rows = await this.query(`SELECT contact_id, to_id FROM \`${this.rawDataset}.hubspot_links\` WHERE relation = 'parent_of' AND to_id IS NOT NULL`);
+    return familyLinksFrom(rows.map((r) => ({ contactId: String(r.contact_id), toId: String(r.to_id), relation: "parent_of" as const })));
+  }
+
+  /** The latest switch row an admin saved (customers-api writes it); off before there is one. */
+  async readHubspotOn(): Promise<boolean> {
+    if (!(await this.exists(this.adminDataset, "hubspot_join"))) return false;
+    const rows = await this.query(`SELECT turned_on FROM \`${this.adminDataset}.hubspot_join\` ORDER BY set_at DESC LIMIT 1`);
+    return rows[0]?.turned_on === true;
+  }
+
+  async writeHubspotPreview(p: HubspotPreview, builtAt: string) {
+    await this.load("hubspot_preview", p.stats.map((x) => ({ built_at: builtAt, metric: x.metric, dimension: x.dimension, value: x.value })));
+    await this.load("hubspot_preview_items", p.items.map((i) => ({
+      item_kind: i.itemKind, rule: i.rule, hubspot_ids: i.hubspotIds, hubspot_name: i.hubspotName, hubspot_kind: i.hubspotKind, person_id: i.personId, person_name: i.personName,
+      household_id: i.householdId, household_label: i.householdLabel, n: i.n, built_at: builtAt,
+    })));
+  }
+
+  async readHubspotPreviewCounts() {
+    const t = (n: string) => `\`${this.outDataset}.${this.out(n)}\``;
+    const rows = await this.query(`SELECT (SELECT COUNT(*) FROM ${t("hubspot_preview")}) AS stat_rows, (SELECT COUNT(*) FROM ${t("hubspot_preview_items")}) AS item_rows`);
+    return { stats: Number(rows[0]?.stat_rows ?? 0), items: Number(rows[0]?.item_rows ?? 0) };
+  }
+
+  async readHubspotPersonInput(): Promise<HubspotPersonInput> {
+    const out: HubspotPersonInput = { facts: [], links: [], companies: [], programs: [] };
+    if (!(await this.exists(this.rawDataset, "hubspot"))) return out;
+    const facts = await this.query(
+      `SELECT source_id, kind, CAST(added_at AS STRING) AS added, job_title FROM \`${this.rawDataset}.hubspot\` WHERE kind IN ('participant', 'org_contact')`,
+    );
+    out.facts = facts.map((r): HubspotFact => ({ contactId: String(r.source_id), kind: String(r.kind) as PersonKind, addedAt: this.str(r.added), jobTitle: this.str(r.job_title) }));
+    if (await this.exists(this.rawDataset, "hubspot_links")) {
+      const links = await this.query(
+        `SELECT contact_id, to_type, to_id, relation FROM \`${this.rawDataset}.hubspot_links\` WHERE relation IN ('company', 'program', 'signer_only') AND to_id IS NOT NULL`,
+      );
+      out.links = links.map((r) => ({ contactId: String(r.contact_id), toType: String(r.to_type) as "company" | "deal", toId: String(r.to_id), relation: String(r.relation) as "company" | "program" | "signer_only" }));
+    }
+    if (await this.exists(this.rawDataset, "hubspot_companies")) {
+      const rows = await this.query(`SELECT company_id, company_name FROM \`${this.rawDataset}.hubspot_companies\``);
+      out.companies = rows.map((r) => ({ companyId: String(r.company_id), name: this.str(r.company_name) }));
+    }
+    if (await this.exists(this.rawDataset, "hubspot_programs")) {
+      const rows = await this.query(`SELECT deal_id, program_name, CAST(program_date AS STRING) AS program_day, pipeline FROM \`${this.rawDataset}.hubspot_programs\``);
+      out.programs = rows.map((r) => ({ dealId: String(r.deal_id), name: this.str(r.program_name), date: this.str(r.program_day), pipeline: this.str(r.pipeline) }));
+    }
+    return out;
+  }
+
+  async writeHubspotPeople(items: PersonHubspotItem[], builtAt: string) {
+    await this.load("person_hubspot", items.map((i) => ({ person_id: i.personId, item_kind: i.itemKind, item_name: i.itemName, item_date: i.itemDate, built_at: builtAt })));
+  }
+
+  async readHubspotPeopleCount() {
+    const rows = await this.query(`SELECT COUNT(*) AS item_rows FROM \`${this.outDataset}.${this.out("person_hubspot")}\``);
+    return Number(rows[0]?.item_rows ?? 0);
   }
 
   async dropScratch() {

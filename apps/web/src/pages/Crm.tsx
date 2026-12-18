@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
-import { CRM_SEARCH_KIND_LABELS, CRM_SEARCH_LIMIT, type CrmHouseholdRef } from "@dash/shared";
+import { CRM_HUBSPOT_ITEM_LABELS, CRM_SEARCH_KIND_LABELS, CRM_SEARCH_LIMIT, type CrmHouseholdRef, type CrmHubspotItem } from "@dash/shared";
+import { formatDate } from "../lib/format";
 import { ApiError } from "../lib/api";
 import { canSeeSensitive, useCrmHousehold, useCrmPerson, useCrmSearch, useCustomersMe } from "../lib/customers";
 import { DetailTabs, KeyFacts, lineTabs, MapCard, MoneyTab, SeasonTimeline, SourcesTab } from "./CrmDetail";
@@ -168,6 +169,7 @@ export function CrmPersonPage() {
                     ["Phones", p.phones.join(", ") || "–"],
                     ["Address", addressText(p.address)],
                     ["Email", consentText(p.emailConsent)],
+                    ["Job title", (data.hubspot ?? []).find((i) => i.kind === "job_title")?.name ?? null],
                   ] as Array<[string, ReactNode]>)),
               ["Found in", sourcesText(p.sources)],
               [
@@ -187,6 +189,7 @@ export function CrmPersonPage() {
           <DetailTabs
             tabs={[
               ...lineTabs(d, names, admin, false),
+              { id: "hubspot", label: "HubSpot", show: (data.hubspot ?? []).some((i) => i.kind !== "job_title"), render: () => <HubspotTab items={data.hubspot} /> },
               { id: "money", label: "Money", show: admin && (d.sessions.length > 0 || d.bookings.length > 0), render: () => <MoneyTab kind="person" id={p.personId} names={names} /> },
               { id: "notes", label: "Notes", show: sensitive, render: () => <NotesSection kind="person" id={p.personId} /> },
               {
@@ -205,6 +208,22 @@ export function CrmPersonPage() {
         </>
       )}
     </Page>
+  );
+}
+
+/** PR 10b: programs (newest first), the waiver date and schools, from HubSpot. */
+function HubspotTab({ items }: { items: CrmHubspotItem[] }) {
+  const rows = items.filter((i) => i.kind !== "job_title");
+  return (
+    <SimpleTable head={["What", "Name", "Date"]} empty={rows.length === 0}>
+      {rows.map((i, k) => (
+        <tr key={k}>
+          <td>{CRM_HUBSPOT_ITEM_LABELS[i.kind]}</td>
+          <td>{i.name ?? "–"}</td>
+          <td>{i.date ? formatDate(i.date) : "–"}</td>
+        </tr>
+      ))}
+    </SimpleTable>
   );
 }
 

@@ -133,4 +133,10 @@ export class CachedAdminStore implements AdminStore {
   setHubspotSettings(settings: CrmHubspotSettings, by: string) {
     return this.inner.setHubspotSettings(settings, by);
   }
+  getHubspotSwitch() {
+    return this.inner.getHubspotSwitch();
+  }
+  setHubspotSwitch(on: boolean, by: string) {
+    return this.inner.setHubspotSwitch(on, by);
+  }
 }
