@@ -73,7 +73,8 @@ export type ParsedSearch =
   | { kind: "zip"; zip: string }
   | { kind: "address"; street: string; unit: string }
   /** first: compatible first-name keys; firstPrefix: "" or a prefix; one word searches first OR last. */
-  | { kind: "name"; first: string[]; firstPrefix: string; last: string; lastPrefix: boolean; either: boolean };
+  /** wholeLast: two or more words read as one last name ("de la", "de la cruz"), matched as the start of a whole last-name key; "" for one word. */
+  | { kind: "name"; first: string[]; firstPrefix: string; last: string; lastPrefix: boolean; either: boolean; wholeLast: string };
 
 export const SEARCH_MAX_LENGTH = 200;
 /** One word with a dot or underscore inside ("jane.sm", "j_smith"): the start of an email, not a name. Initials ("J.R.") stay names. */
@@ -133,8 +134,10 @@ export function parseSearch(raw: unknown): { ok: true; search: ParsedSearch } | 
   const first = nicknamesOf(firstWord);
   // Initials and names of 3+ letters also match longer names ("Alex" → Alexandra), as in matching.
   const firstPrefix = firstWord.length === 1 || firstWord.length >= 3 ? firstWord : "";
-  if (words.length === 1) return { ok: true, search: { kind: "name", first, firstPrefix, last: firstWord, lastPrefix: firstWord.length >= 3, either: true } };
-  return { ok: true, search: { kind: "name", first, firstPrefix, last: lastWord, lastPrefix: lastWord.length >= 3, either: false } };
+  if (words.length === 1) return { ok: true, search: { kind: "name", first, firstPrefix, last: firstWord, lastPrefix: firstWord.length >= 3, either: true, wholeLast: "" } };
+  // Typed as "Last, First", the words after the comma aren't a last name.
+  const wholeLast = comma > 0 ? "" : words.join(" ");
+  return { ok: true, search: { kind: "name", first, firstPrefix, last: lastWord, lastPrefix: lastWord.length >= 3, either: false, wholeLast } };
 }
 
 /** Does this person's keys answer the search? (The demo warehouse's version of the SQL.) */
@@ -153,7 +156,8 @@ export function keysMatch(s: ParsedSearch, keys: SearchKey[]): boolean {
     case "name": {
       const firstOk = has("first", (v) => s.first.includes(v) || (!!s.firstPrefix && v.startsWith(s.firstPrefix)));
       const lastOk = has("last", (v) => v === s.last || (s.lastPrefix && v.startsWith(s.last)));
-      return s.either ? firstOk || lastOk : firstOk && lastOk;
+      const wholeOk = !!s.wholeLast && has("last", (v) => v.startsWith(s.wholeLast));
+      return (s.either ? firstOk || lastOk : firstOk && lastOk) || wholeOk;
     }
   }
 }

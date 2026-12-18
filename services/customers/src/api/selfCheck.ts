@@ -228,6 +228,12 @@ export async function apiSelfCheck(
       log.info("api selfcheck access log stream", { write: how, readBack: rows.length });
       return how === "stream" && rows[0]?.targetId === marker;
     }],
+    // Access → Access log's query, on the real log (read only).
+    ["access_log_list", async () => {
+      const [all, filtered] = await Promise.all([admin.listAccessLog({}, 5), admin.listAccessLog({ email: "selfcheck@example.com", action: "search" }, 5)]);
+      log.info("api selfcheck access log list", { rows: all.length, filtered: filtered.length });
+      return all.length <= 5 && all.every((r) => !r.action.startsWith("selfcheck")) && filtered.length === 0;
+    }],
     ["access_list_readable", async () => {
       const l = await access.get();
       log.info("api selfcheck access list", { viewers: l.viewers.length, sensitive: l.sensitive.length, admins: l.admins.length });

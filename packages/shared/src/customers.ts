@@ -376,6 +376,47 @@ export interface CrmRemovalsResponse {
   removals: CrmRemovalRow[];
 }
 
+/** One access-log row as admins see it (Access → Access log): never contact details or search text. */
+export interface CrmAccessLogRow {
+  at: string;
+  email: string;
+  action: string;
+  /** The person, household, note or removal opened; for a search, its kind. */
+  targetId: string | null;
+  rowCount: number;
+}
+
+export interface CrmAccessLogResponse {
+  rows: CrmAccessLogRow[];
+}
+
+/** Access → Access log shows the latest this many rows (filtered by person or action). */
+export const ACCESS_LOG_LIMIT = 500;
+
+/** Plain words for each access-log action; preview lists show their view's name. */
+export const ACCESS_LOG_ACTION_LABELS: Record<string, string> = {
+  search: "Search",
+  person_page: "Opened a person",
+  household_page: "Opened a household",
+  money_view: "Opened Money",
+  notes_open: "Opened notes",
+  note_add: "Added a note",
+  note_edit: "Edited a note",
+  note_delete: "Deleted a note",
+  aid_view: "Opened financial aid",
+  aid_settings: "Opened Settings → Financial aid",
+  aid_rules_update: "Changed financial aid rules",
+  remove: "Removed a person",
+  remove_undo: "Undid a removal",
+  removals_list: "Opened Removals",
+  access_list: "Opened Access",
+  access_update: "Changed Access",
+  access_log_view: "Opened the access log",
+  summary: "Opened the match preview",
+  person: "Match preview: person",
+  household: "Match preview: household",
+};
+
 /** Financial aid per household and season (sensitive level). */
 export interface CrmAidRow {
   season: number;

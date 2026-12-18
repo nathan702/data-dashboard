@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
 import {
+  ACCESS_LOG_LIMIT,
   aidRulesSchema,
   customerAccessListSchema,
   isPreviewView,
@@ -8,6 +9,7 @@ import {
   KEPT_APART_REASON_LABELS,
   NOTE_MAX_LENGTH,
   type AidSettingsResponse,
+  type CrmAccessLogResponse,
   type CrmAidResponse,
   type CrmDetail,
   type CrmMoneyResponse,
@@ -391,6 +393,16 @@ export function createCustomersApi(opts: CustomersApiOptions) {
       return;
     }
     res.json(out);
+  });
+
+  // Access → Access log (admins): who opened what, never contact details or search text.
+  api.get("/access-log", admin, async (req, res) => {
+    const email = typeof req.query.email === "string" ? req.query.email.trim().toLowerCase().slice(0, 200) : "";
+    const action = typeof req.query.action === "string" && /^[a-z_]{1,40}$/.test(req.query.action) ? req.query.action : "";
+    const rows = await opts.admin.listAccessLog({ email, action }, ACCESS_LOG_LIMIT);
+    await logged(req, "access_log_view", null, rows.length);
+    const body: CrmAccessLogResponse = { rows: rows.map((r) => ({ at: r.at, email: r.email, action: r.action, targetId: r.targetId, rowCount: r.rowCount })) };
+    res.json(body);
   });
 
   api.get("/access", admin, async (req, res) => {

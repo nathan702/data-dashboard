@@ -450,3 +450,7 @@ a.button { text-decoration: none; color: inherit; display: inline-flex; align-it
 .row-off td { color: var(--text-muted); }
 .household-map-card { width: 320px; max-width: 100%; }
 .household-map { height: 200px; border-radius: 8px; overflow: hidden; background: var(--wash); position: relative; z-index: 0; }
+
+.access-log-filters { display: flex; flex-direction: row; gap: 16px; flex-wrap: wrap; }
+.access-log-filters .field { flex: 1; }
+.access-log-filters .field { min-width: 220px; }

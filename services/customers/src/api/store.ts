@@ -260,12 +260,13 @@ export class MemoryCrmStore implements CrmStore {
     return this.res.members
       .filter((m) => m.personId === p.personId)
       .map((m) => ({ householdId: m.householdId, label: this.res.households.find((h) => h.householdId === m.householdId)?.label ?? "Household", role: m.role }))
-      .sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : a.householdId < b.householdId ? -1 : 1));
+      .sort((a, b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase()) || (a.householdId < b.householdId ? -1 : 1));
   }
 
   async search(s: ParsedSearch, limit = CRM_SEARCH_LIMIT) {
     const hits = this.res.people.filter((p) => this.visible(p.personId) && keysMatch(s, this.res.searchKeys.filter((k) => k.personId === p.personId)));
-    const key = (p: PersonOut) => `${p.lastName ?? ""}\u0000${p.firstName ?? ""}\u0000${p.personId}`;
+    // Case doesn't change the order ("de la Cruz" files under D), as in the SQL.
+    const key = (p: PersonOut) => `${(p.lastName ?? "").toLowerCase()}\u0000${(p.firstName ?? "").toLowerCase()}\u0000${p.personId}`;
     hits.sort((a, b) => (key(a) < key(b) ? -1 : 1));
     return {
       total: hits.length,
@@ -303,7 +304,7 @@ export class MemoryCrmStore implements CrmStore {
         const p = people.get(m.personId)!;
         return shapeMember({ personId: p.personId, role: m.role, kind: p.kind, firstName: p.firstName, lastName: p.lastName, birthYear: p.birthYear, emails: p.emails, phones: p.phones, sources: p.sources });
       })
-      .sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role) || (`${a.lastName} ${a.firstName} ${a.personId}` < `${b.lastName} ${b.firstName} ${b.personId}` ? -1 : 1));
+      .sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role) || (`${a.lastName} ${a.firstName}`.toLowerCase() + a.personId < `${b.lastName} ${b.firstName}`.toLowerCase() + b.personId ? -1 : 1));
     return {
       household: {
         householdId: h.householdId, label: h.label, address: h.address, memberCount: h.memberCount, camperCount: h.camperCount, guardianCount: h.guardianCount,
@@ -378,6 +379,8 @@ export interface AdminStore {
   logAccess(entry: AccessLogEntry): Promise<void>;
   /** The latest entries for an action (self-check and tests). */
   readAccessLog(action: string, limit: number): Promise<AccessLogEntry[]>;
+  /** Access → Access log: the latest rows, newest first, optionally of one person (email) or action; self-check rows left out. */
+  listAccessLog(filter: { email?: string; action?: string }, limit: number): Promise<AccessLogEntry[]>;
   /** BigQuery: how the last access-log row was written (streamed, or the DML fallback). */
   lastLogWrite?: "stream" | "dml" | null;
   /** The ingest's removals query (self-check): how many hashes. */
@@ -547,6 +550,12 @@ export class MemoryAdminStore implements AdminStore {
   }
   async readAccessLog(action: string, limit: number) {
     return this.log.filter((e) => e.action === action).slice(-limit).reverse();
+  }
+  async listAccessLog(filter: { email?: string; action?: string }, limit: number) {
+    return this.log
+      .filter((e) => !e.action.startsWith("selfcheck") && (!filter.email || e.email === filter.email) && (!filter.action || e.action === filter.action))
+      .slice(-limit)
+      .reverse();
   }
   async countRemovals() {
     return new Set(this.removals.map((r) => r.hash)).size;

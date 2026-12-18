@@ -775,6 +775,25 @@ Decisions made while building:
   made-up email, no person; the log's pages never list it) and read back;
   it fails if the stream fell back to DML.
 
+**PR 7d · Access log page, multi-word last names** (built, after the user
+tried PR 7c). Decisions made while building:
+- *Access → Access log* (admins): the latest 500 rows, newest first, with
+  who, when, what (in plain words), what was opened (a link to the person or
+  household, or a search's kind) and how many rows; filtered by person or by
+  action. Self-check rows are left out. Opening it is logged as
+  `access_log_view`. The design always said admins can see the log; until
+  now nothing showed it.
+- *Sorting ignores case:* BigQuery sorts capitals before lowercase, so
+  "de la Cruz" came after every capitalised name. Search results, household
+  members and household lists now sort by `LOWER(...)`, so it files under D.
+- *Last names of several words:* "de la" was read as first name "de" and
+  last name "la", so it found no one. A search of two or more words now also
+  matches when all the words are the start of a whole last name ("de la",
+  "de la cruz"), alongside first + last ("Maria Cruz", "Maria de la Cruz").
+  Typed as "de la Cruz, Maria", the first name isn't read as part of the last.
+- *Self-check:* `access_log_list` runs the page's query on the real log (read
+  only); the name probes run the new last-name query.
+
 **PR 9 · Always/never merge rules** (only if the preview showed the need).
 
 ### Session 5 — HubSpot (Phase 3)

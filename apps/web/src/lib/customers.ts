@@ -2,6 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import type {
   AidRule,
   AidSettingsResponse,
+  CrmAccessLogResponse,
   CrmAidResponse,
   CrmHouseholdDetail,
   CrmMoneyResponse,
@@ -186,4 +187,10 @@ export function useUndoRemoval() {
 /** Money (PR 7b): admins only, fetched when the Money tab opens (logged as money_view). */
 export function useCrmMoney(kind: NoteTargetKind, id: string | undefined, ready: boolean) {
   return useCustomersApi<CrmMoneyResponse>(ready && !!id, ["crm-money", kind, id], `/${kind}/${encodeURIComponent(id ?? "")}/money`);
+}
+
+/** Access → Access log (admins); opening it is itself logged. */
+export function useAccessLog(email: string, action: string) {
+  const qs = new URLSearchParams({ ...(email ? { email } : {}), ...(action ? { action } : {}) });
+  return useCustomersApi<CrmAccessLogResponse>(true, ["access-log", email, action], `/access-log?${qs}`);
 }
