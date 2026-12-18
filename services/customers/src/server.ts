@@ -10,7 +10,7 @@ import { FirestorePageSettings, loadOfficialSchools, MemoryPageSettings } from "
 import { BigQuerySnapshotSource, LiveCrmStore } from "./api/snapshot.js";
 import { MemoryAdminStore, MemoryCrmStore, MemoryPreviewStore } from "./api/store.js";
 import { googleWarmVerifier } from "./api/warm.js";
-import { DEMO_CONTACTS } from "./demo.js";
+import { DEMO_CONTACTS, DEMO_HUBSPOT_CATALOG } from "./demo.js";
 import { makeLogger } from "./log.js";
 import { PSEUDONYMIZATION_SECRET } from "./job.js";
 import { buildActivity } from "./match/activity.js";
@@ -63,11 +63,12 @@ const warmUp = async () => {
 };
 if (live) void warmUp();
 const secrets = projectId ? new SecretManagerStore(projectId) : null;
+const demoPreview = demoBuild ? Object.assign(new MemoryPreviewStore(demoBuild), { hubspotCatalogRows: DEMO_HUBSPOT_CATALOG }) : null;
 const app = createCustomersApi({
   auth: firebase && !authDisabled ? { allowedDomains, verifyIdToken: (t) => getAuth(firebase).verifyIdToken(t, true) } : null,
   allowedDomains: allowedDomains.length ? allowedDomains : ["localhost"],
   access: firebase ? new FirestoreAccessList(getFirestore(firebase)) : new MemoryAccessList({ viewers: [], sensitive: [], admins: ["dev@localhost"] }),
-  preview: demoBuild ? new MemoryPreviewStore(demoBuild) : bq!,
+  preview: demoPreview ?? bq!,
   crm: demoBuild ? new MemoryCrmStore(demoBuild, demoActivity, demoAid, memoryAdmin!.removedIds, undefined, demoDetails) : live!,
   admin,
   log,

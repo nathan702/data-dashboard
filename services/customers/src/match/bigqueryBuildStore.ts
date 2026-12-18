@@ -13,7 +13,11 @@ import type { DetailMarts, DetailResult } from "./details.js";
 import type { ActivityTotals, AidTotals, BuildStore, DetailCounts } from "./store.js";
 import { cleanSchool } from "@dash/shared";
 
-const SOURCES: ContactSource[] = ["campminder", "fareharbor", "hubspot", "shopify", "square"];
+/**
+ * Sources read into matching. HubSpot (PR 10) is read into raw_contacts.hubspot
+ * but kept out until its own preview is checked and turned on (PR 10b).
+ */
+const SOURCES: ContactSource[] = ["campminder", "fareharbor", "shopify", "square"];
 /** Bump when the matching rules change, so the next run rebuilds even if no source did. */
 export const BUILD_VERSION = "5";
 
@@ -59,6 +63,11 @@ export const SCHEMAS: Record<string, TableField[]> = {
     S("parent_occupations", "STRING", "REPEATED"), S("heard_about"), S("built_at", "TIMESTAMP"),
   ],
   school_spellings: [S("entered", "STRING", "REQUIRED"), S("campers", "INT64"), S("built_at", "TIMESTAMP")],
+  // PR 10: HubSpot's lists for Settings → HubSpot, copied from raw_contacts (metadata and counts only).
+  hubspot_catalog: [
+    S("catalog_kind", "STRING", "REQUIRED"), S("name"), S("label"), S("field_type"), S("choice_values", "STRING", "REPEATED"), S("choice_labels", "STRING", "REPEATED"),
+    S("n", "INT64"), S("read_at", "TIMESTAMP"),
+  ],
 };
 /** Self-check only (scratch): the records' keys into the marts, to count the marts' totals in SQL. */
 const SCRATCH_SCHEMAS: Record<string, TableField[]> = {
@@ -517,6 +526,21 @@ export class BigQueryBuildStore implements BuildStore {
   }
 
   /** Self-check only: drop this store's scratch tables. */
+  /**
+   * HubSpot's lists (PR 10) for the API, which can't read raw_contacts:
+   * customers.hubspot_catalog replaced by a copy of raw_contacts.hubspot_catalog.
+   * null before the ingest has read HubSpot.
+   */
+  async copyHubspotCatalog(): Promise<{ source: number; copied: number } | null> {
+    if (!(await this.exists(this.rawDataset, "hubspot_catalog"))) return null;
+    const cols = SCHEMAS.hubspot_catalog!.map((f) => f.name).join(", ");
+    await this.query(`CREATE OR REPLACE TABLE \`${this.outDataset}.${this.out("hubspot_catalog")}\` AS SELECT ${cols} FROM \`${this.rawDataset}.hubspot_catalog\``);
+    const [rows] = await Promise.all([
+      this.query(`SELECT (SELECT COUNT(*) FROM \`${this.rawDataset}.hubspot_catalog\`) AS source_rows, (SELECT COUNT(*) FROM \`${this.outDataset}.${this.out("hubspot_catalog")}\`) AS copied_rows`),
+    ]);
+    return { source: Number(rows[0]?.source_rows ?? 0), copied: Number(rows[0]?.copied_rows ?? 0) };
+  }
+
   async dropScratch() {
     if (!this.prefix) throw new Error("only scratch tables can be dropped");
     for (const name of [...Object.keys(SCHEMAS), ...Object.keys(SCRATCH_SCHEMAS)]) {

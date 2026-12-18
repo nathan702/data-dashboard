@@ -1,3 +1,4 @@
+import type { HubspotCatalogRow } from "./api/store.js";
 import type { ContactRecord } from "./types.js";
 
 /**
@@ -116,3 +117,21 @@ export function demoSecrets(): string[] {
   }
   return [...out];
 }
+
+/** Made-up HubSpot lists for the local demo's Settings → HubSpot (PR 10): property names and labels, never people. */
+const cat = (kind: string, name: string, label: string | null, extra: Partial<HubspotCatalogRow> = {}): HubspotCatalogRow => ({
+  kind, name, label, fieldType: null, choiceValues: [], choiceLabels: [], n: null, readAt: "2026-12-18T12:50:00Z", ...extra,
+});
+export const DEMO_HUBSPOT_CATALOG: HubspotCatalogRow[] = [
+  cat("contact_property", "contact_type", "Contact type", { fieldType: "enumeration", choiceValues: ["Waiver Submission", "School Staff", "Vendor"], choiceLabels: ["Waiver Submission", "School Staff", "Vendor"] }),
+  cat("contact_property", "marketing_ok", "Marketing OK?", { fieldType: "enumeration", choiceValues: ["Yes", "No"], choiceLabels: ["Yes", "No"] }),
+  cat("contact_property", "jobtitle", "Job Title", { fieldType: "string" }),
+  cat("contact_property", "date_of_birth", "Date of birth", { fieldType: "date" }),
+  cat("deal_property", "start_datetime", "Program start", { fieldType: "datetime" }),
+  cat("contact_label", "USER_DEFINED:11", "Child"),
+  cat("contact_label", "USER_DEFINED:12", "Parent/Guardian"),
+  cat("contact_label", "USER_DEFINED:13", "Emergency contact"),
+  cat("deal_label", "USER_DEFINED:21", "Waiver Signer Only"),
+  ...Object.entries({ contacts: 1240, kept: 1228, participant: 410, guardian: 380, org_contact: 160, customer: 278, programs: 96, parent_links: 371, marketing_no: 85 }).map(([name, n]) => cat("count", name, null, { n })),
+  ...Object.entries({ "Waiver Submission": 790, "School Staff": 160, Vendor: 12, "(blank)": 278 }).map(([name, n]) => cat("type_count", name, null, { n })),
+];

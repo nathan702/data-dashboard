@@ -30,6 +30,10 @@ export interface ContactRecord {
   sourceHouseholdId?: string | null;
   /** The source's own marketing flag: true = opted in, false = unsubscribed, null = unknown. */
   emailConsent?: boolean | null;
-  /** Campers only: year of birth (the full birth date is never stored). */
+  /** Campers and HubSpot contacts with a birth date: year of birth (the full birth date isn't stored yet). */
   birthYear?: number | null;
+  /** HubSpot (PR 10): when the contact was added to HubSpot (a waiver's date signed). */
+  addedAt?: string | null;
+  /** HubSpot school program contacts only: job title. */
+  jobTitle?: string | null;
 }

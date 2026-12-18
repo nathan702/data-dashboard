@@ -5,6 +5,8 @@ import type {
   CrmAccessLogResponse,
   CrmAidResponse,
   CrmHouseholdDetail,
+  CrmHubspotSettings,
+  CrmHubspotSettingsResponse,
   CrmMoneyResponse,
   CrmNotesResponse,
   CrmRemovalsResponse,
@@ -161,6 +163,20 @@ export function useSaveAidRules() {
   return useMutation({
     mutationFn: async (rules: AidRule[]) => call<{ rules: AidRule[] }>(`${BASE}/settings/aid`, await getToken(), { method: "PUT", body: { rules } }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["customers", "aid-settings"] }),
+  });
+}
+
+// ---- Settings → HubSpot (PR 10, admins) ----
+export function useHubspotSettings() {
+  return useCustomersApi<CrmHubspotSettingsResponse>(true, ["hubspot-settings"], "/settings/hubspot");
+}
+
+export function useSaveHubspotSettings() {
+  const { getToken } = useAuth();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (settings: CrmHubspotSettings) => call<{ settings: CrmHubspotSettings }>(`${BASE}/settings/hubspot`, await getToken(), { method: "PUT", body: { settings } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["customers", "hubspot-settings"] }),
   });
 }
 

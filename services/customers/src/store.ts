@@ -13,6 +13,8 @@ export interface ContactStore {
   ensureTables(source: ContactTable): Promise<void>;
   /** Insert or replace by source id. Returns how many rows were written. */
   upsert(source: ContactTable, records: ContactRecord[]): Promise<number>;
+  /** Replace every stored record of a source at once (HubSpot's full read). */
+  replaceAll(source: ContactTable, records: ContactRecord[]): Promise<number>;
   /** Every stored record of a source (for purging removed people). */
   all(source: ContactTable): Promise<ContactRecord[]>;
   deleteIds(source: ContactTable, sourceIds: string[]): Promise<number>;
@@ -41,6 +43,10 @@ export class MemoryContactStore implements ContactStore {
     await this.ensureTables(source);
     const t = this.tables.get(source)!;
     for (const r of records) t.set(r.sourceId, r);
+    return records.length;
+  }
+  async replaceAll(source: ContactTable, records: ContactRecord[]) {
+    this.tables.set(source, new Map(records.map((r) => [r.sourceId, r])));
     return records.length;
   }
   async all(source: ContactTable) {
