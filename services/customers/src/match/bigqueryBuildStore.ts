@@ -45,6 +45,16 @@ const addr = (a: { line1: string | null; line2: string | null; city: string | nu
 });
 
 /**
+ * Adds a source table's rows to `out` one at a time: out.push(...rows) passes
+ * every row as an argument, which overflows the stack past ~100k rows
+ * (FareHarbor has more; it stopped every build after PR 7's deploy).
+ */
+export function appendRecords(out: ContactRecord[], source: ContactSource, rows: Record<string, unknown>[]) {
+  for (const r of rows) out.push(fromRow(source, r));
+  return out;
+}
+
+/**
  * BigQuery, as the customers-build account: reads raw_contacts and
  * customers_admin, writes the customers dataset. Every table is written by a
  * load job (no query parameters, no streaming). `prefix` names scratch tables
@@ -106,7 +116,7 @@ export class BigQueryBuildStore implements BuildStore {
     const out: ContactRecord[] = [];
     for (const s of await this.sources()) {
       const rows = await this.query(`SELECT * FROM \`${this.rawDataset}.${s}\`${limit ? ` LIMIT ${Math.floor(limit)}` : ""}`);
-      out.push(...rows.map((r) => fromRow(s, r)));
+      appendRecords(out, s, rows);
     }
     return out;
   }

@@ -576,6 +576,11 @@ keep Match preview and Access. Decisions made while building:
   email and name, and the person and household pages (campers carry no
   contact fields). `BUILD_VERSION` 3, so the next build reruns and writes
   `search_keys`.
+- *Fix after the first deploy:* the build's reader added each source table's
+  rows with `push(...rows)`, which overflows the stack past about 100k rows
+  (FareHarbor has more), so every build stopped with "Maximum call stack size
+  exceeded". It now adds them one at a time; a test reads 300k rows and runs
+  the build on 250k records.
 
 **PR 8 · Notes, tags, financial aid, removal.** Sensitive access level;
 notes (with 30-day previous versions); admin-managed tag list; financial aid
