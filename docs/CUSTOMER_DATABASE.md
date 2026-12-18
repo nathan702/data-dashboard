@@ -73,6 +73,12 @@ readable by the dashboard's accounts.
     access log, sync log.
 - Nothing about contact data is written to the existing datasets, Firestore,
   logs or Slack. The existing privacy rules don't change.
+- **customers-api's memory** (PR 7e) holds a read-only copy of the
+  `customers` tables it serves, plus notes and financial-aid rules, so pages
+  don't wait on BigQuery. It's not a new storage location: nothing is written
+  to disk, the copy is gone when the instance stops (it scales to zero
+  outside working hours), it's read by the same `customers-api` account that
+  reads BigQuery, and logs about it carry counts and timings only.
 - Activity (camp sessions, bookings, orders) is joined in from the marts
   **one way**: the customer build reads the marts, and the marts never read
   the customer data. Joins use ids the marts already have (booking id, order
@@ -323,7 +329,9 @@ campaigns), not a card grid.
 The data is small (tens of thousands of people), so BigQuery scans are
 small. `customers.people` clustered by normalized email and last name,
 with a BigQuery search index on names, emails and phones. Single lookups
-should take ~1 s, audience counts 1–3 s. The new API is its own Cloud Run
+should take ~1 s, audience counts 1–3 s. (PR 7e: lookups and pages are now
+served from a copy in customers-api's memory, kept warm in working hours;
+see Session 4.) The new API is its own Cloud Run
 service, so a cold start adds a few seconds to the first request (the same
 trade-off as item 19). The self-check measures and reports both times, but
 doesn't fail the deploy on them.
@@ -793,6 +801,55 @@ tried PR 7c). Decisions made while building:
   Typed as "de la Cruz, Maria", the first name isn't read as part of the last.
 - *Self-check:* `access_log_list` runs the page's query on the real log (read
   only); the name probes run the new last-name query.
+
+**PR 7e · The CRM in memory** (built, after measuring PR 7d: a page waited
+2–3 s and a search about 2 s, because each BigQuery query costs about half a
+second however small, and the first request after a quiet spell started an
+instance cold). Decisions made while building:
+- *A copy of the tables in customers-api's memory:* people, households,
+  members, search keys, which records belong to whom, activity, financial
+  aid, camp sessions, bookings, money lines, household facts and school
+  spellings (about 1.4 million rows, 160 MB in BigQuery). It's read with
+  `tabledata.list` (no query, so nothing billed), 10,000 rows a call, 12 calls
+  at a time. Search uses sorted key lists (exact and prefix lookups by binary
+  search) that give the same people as the SQL; the person, household and
+  money pages are built from maps by id. See 3.1 for what this means for
+  privacy (no new storage location).
+- *Always the whole build, never a mix:* the copy is labelled with the
+  tables' last change (`customers.__TABLES__`); after loading, the label is
+  read again, and if a build finished meanwhile the new copy is discarded and
+  the old one kept until the next try. Until a copy is ready (just after a
+  start), every request is answered from BigQuery as before.
+- *Kept warm in working hours:* Cloud Scheduler's `customers-warm` job calls
+  `POST /customers-api/internal/warm` every 10 minutes, Monday to Friday 8:00
+  to 19:50 Eastern (`CUSTOMERS_WARM_HOURS` and `_DAYS` in `infra/config.sh`).
+  Each call checks the label (one metadata query) and reloads only after a
+  build. Only a Google-signed ID token for the scheduler's service account,
+  made for customers-api's own address, is accepted; anything else gets 401
+  and runs nothing, and the deploy checks that an unsigned call is refused
+  (directly and through the website). Outside those hours the instance stops
+  after a quiet spell; the next request starts it, is answered from BigQuery,
+  and starts the load. A request more than 10 minutes after the last check
+  also starts one in the background.
+- *One instance, 2 GiB:* `--max-instances=1` so a write updates the only copy;
+  `--memory=2Gi`. A reload keeps the old copy serving unless the heap is past
+  700 MB, when it's dropped first (BigQuery answers during the load).
+  Request-based billing is kept: the scheduler's calls keep the instance
+  alive without paying for idle time. Expected cost: about $0–2 a month.
+- *Writes:* notes, aid rules and removals go to BigQuery first, then memory
+  is updated (notes and rules are read again; removals are re-read and hidden
+  at once). Match preview pages and the access-log page stay on BigQuery
+  (admins only, rarely opened). Access-log rows are still written before any
+  data is sent.
+- *Self-check:* `memory_copy` loads the copy from the real tables as the
+  service does, logs how long it took, the heap it used and the rows per
+  table, then compares memory with BigQuery for real searches of each kind
+  (picked from the keys, never logged), the largest person and household
+  (pages, money, aid, removal info, note records), aid candidates and school
+  spellings. A difference fails the deploy, logging which part differed as
+  booleans only. The tests write the demo build exactly as the build loads
+  it, read it back as `tabledata.list` returns it, and require identical
+  answers.
 
 **PR 9 · Always/never merge rules** (only if the preview showed the need).
 

@@ -160,21 +160,37 @@ echo "==> Customer database: API (Cloud Run service customers-api; docs/CUSTOMER
 # account (customers-api-check job): every query the API runs (preview,
 # each kind of search, person and household pages), against the real tables,
 # an access-log row written and read on a scratch table, and one streamed into
-# the real access log (action selfcheck_stream, no person). min-instances
-# stays 0 for now (a cold start adds a few seconds); --min-instances=1 keeps
-# one warm.
+# the real access log (action selfcheck_stream, no person), and (PR 7e) the
+# memory copy loaded from the real tables and compared with BigQuery.
+#
+# PR 7e: customers-api keeps the CRM tables in memory (about 2 GiB), so it
+# runs one instance (writes update that one copy). Cloud Scheduler's
+# customers-warm job calls /customers-api/internal/warm every 10 minutes in
+# working hours (CUSTOMERS_WARM_HOURS / _DAYS in infra/config.sh), which keeps
+# the instance alive and the copy current; only a Google-signed token for the
+# scheduler account is accepted. min-instances stays 0: outside those hours the
+# first request after a quiet spell starts it cold and is answered from
+# BigQuery while the copy loads. --min-instances=1 would keep it warm always.
 CUST_API_SA="customers-api@$PROJECT_ID.iam.gserviceaccount.com"
 CUST_API_OK=1
 if gcloud iam service-accounts describe "$CUST_API_SA" >/dev/null 2>&1; then
-  CUST_API_ENV="GCP_PROJECT_ID=$PROJECT_ID,BQ_LOCATION=$BQ_LOCATION,ALLOWED_DOMAINS=$WORKSPACE_DOMAIN"
+  # Cloud Run's deterministic URL, known before the first deploy: the warm-up token's audience.
+  CUST_API_URL="https://customers-api-$PROJECT_NUMBER.$REGION.run.app"
+  CUST_API_ENV="GCP_PROJECT_ID=$PROJECT_ID,BQ_LOCATION=$BQ_LOCATION,ALLOWED_DOMAINS=$WORKSPACE_DOMAIN,NODE_OPTIONS=--max-old-space-size=1700"
   gcloud run deploy customers-api --image="$REPO/customers:$TAG" --region="$REGION" \
     --service-account="$CUST_API_SA" --allow-unauthenticated \
-    --min-instances=0 --max-instances=2 --memory=512Mi \
-    --command=node --args=services/customers/dist/server.js --set-env-vars="$CUST_API_ENV"
+    --min-instances=0 --max-instances=1 --memory=2Gi --cpu=1 \
+    --command=node --args=services/customers/dist/server.js \
+    --set-env-vars="$CUST_API_ENV,WARM_AUDIENCE=$CUST_API_URL,WARM_CALLER=$SCHED_SA"
   gcloud run jobs deploy customers-api-check --image="$REPO/customers:$TAG" --region="$REGION" \
-    --service-account="$CUST_API_SA" --task-timeout=600 --max-retries=0 --memory=512Mi \
+    --service-account="$CUST_API_SA" --task-timeout=600 --max-retries=0 --memory=2Gi --cpu=1 \
     --command=node --args=services/customers/dist/job.js,api-selfcheck --set-env-vars="$CUST_API_ENV"
   gcloud run jobs execute customers-api-check --region="$REGION" --wait >/dev/null 2>&1 || CUST_API_OK=0
+  if gcloud scheduler jobs describe customers-warm --location="$REGION" >/dev/null 2>&1; then SCHED_CMD=update; else SCHED_CMD=create; fi
+  gcloud scheduler jobs "$SCHED_CMD" http customers-warm --location="$REGION" \
+    --schedule="*/10 $CUSTOMERS_WARM_HOURS * * $CUSTOMERS_WARM_DAYS" --time-zone="America/New_York" \
+    --uri="$CUST_API_URL/customers-api/internal/warm" --http-method=POST --attempt-deadline=5m \
+    --oidc-service-account-email="$SCHED_SA" --oidc-token-audience="$CUST_API_URL" >/dev/null
 else
   echo "   skipped: run infra/setup.sh first (no customers-api account yet)"
   CUST_API_OK=skipped
@@ -211,13 +227,19 @@ fi
 if [ "$CUST_API_OK" != skipped ]; then
   # Through the website, as a browser would call it, with no sign-in: must be refused (401).
   UNSIGNED=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "https://$PROJECT_ID.web.app/customers-api/me" 2>/dev/null || echo 000)
-  if [ "$CUST_API_OK" = 1 ] && [ "$UNSIGNED" = 401 ]; then
-    echo "   ok    customer database: API queries run (preview, search incl. email prefixes, person and household pages, notes, removals, financial aid, detail, money with bookings, schools, access log page), access log streams, unsigned requests refused"
+  # The scheduler's warm-up address, called without its signed token, directly and through the website: refused (401).
+  WARM_DIRECT=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -X POST "$CUST_API_URL/customers-api/internal/warm" 2>/dev/null || echo 000)
+  WARM_SITE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -X POST -H "Authorization: Bearer not-a-token" "https://$PROJECT_ID.web.app/customers-api/internal/warm" 2>/dev/null || echo 000)
+  if [ "$CUST_API_OK" = 1 ] && [ "$UNSIGNED" = 401 ] && [ "$WARM_DIRECT" = 401 ] && [ "$WARM_SITE" = 401 ]; then
+    echo "   ok    customer database: API queries run (preview, search incl. email prefixes, person and household pages, notes, removals, financial aid, detail, money with bookings, schools, access log page), access log streams, memory copy loads and matches BigQuery, unsigned requests and warm-up calls refused"
   elif [ "$CUST_API_OK" != 1 ]; then
-    echo "   FAIL  customer database: API queries — Logs: Cloud Run → Jobs → customers-api-check → the latest execution"
+    echo "   FAIL  customer database: API queries or the memory copy — Logs: Cloud Run → Jobs → customers-api-check → the latest execution"
+    FAILED=1
+  elif [ "$UNSIGNED" != 401 ]; then
+    echo "   FAIL  customer database: an unsigned request to /customers-api/me got HTTP $UNSIGNED, not 401"
     FAILED=1
   else
-    echo "   FAIL  customer database: an unsigned request to /customers-api/me got HTTP $UNSIGNED, not 401"
+    echo "   FAIL  customer database: an unsigned warm-up call got HTTP $WARM_DIRECT (direct) and $WARM_SITE (website), not 401"
     FAILED=1
   fi
 fi

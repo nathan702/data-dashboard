@@ -3,6 +3,8 @@ import type { Logger } from "../log.js";
 import { parseSearch, type ParsedSearch } from "../match/search.js";
 import type { AccessListStore } from "./access.js";
 import { loadOfficialSchools, MemoryPageSettings, SchoolNames, type PageSettingsStore } from "./pageSettings.js";
+import type { SnapshotSource } from "./snapshot.js";
+import { checkSnapshot } from "./snapshotCheck.js";
 import type { AdminStore, CrmStore, PreviewStore } from "./store.js";
 
 /** Tables every preview, search and page query reads; the build writes them all. */
@@ -33,6 +35,8 @@ export async function apiSelfCheck(
     access: AccessListStore;
     /** Settings → Schools and Seasons (Firestore); none saved when absent. */
     pageSettings?: PageSettingsStore;
+    /** PR 7e: the memory copy's tables; the copy is loaded and compared with BigQuery when given. */
+    snapshot?: SnapshotSource;
   },
   log: Logger,
 ): Promise<boolean> {
@@ -234,6 +238,8 @@ export async function apiSelfCheck(
       log.info("api selfcheck access log list", { rows: all.length, filtered: filtered.length });
       return all.length <= 5 && all.every((r) => !r.action.startsWith("selfcheck")) && filtered.length === 0;
     }],
+    // PR 7e: the memory copy, loaded from the real tables, answers as BigQuery does.
+    ...(deps.snapshot ? [["memory_copy", () => checkSnapshot({ source: deps.snapshot!, crm, admin }, { personId, householdId }, log)] as [string, () => Promise<boolean>]] : []),
     ["access_list_readable", async () => {
       const l = await access.get();
       log.info("api selfcheck access list", { viewers: l.viewers.length, sensitive: l.sensitive.length, admins: l.admins.length });

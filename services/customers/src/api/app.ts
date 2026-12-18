@@ -28,6 +28,7 @@ import { keyedHash } from "../keyedHash.js";
 import type { ContactSource } from "../types.js";
 import { cleanAccessList, hasLevel, identify, requireLevel, type AccessListStore, type AuthDeps } from "./access.js";
 import { MemoryPageSettings, SchoolNames, type PageSettingsStore } from "./pageSettings.js";
+import { warmHandler, type WarmDeps } from "./warm.js";
 import { isHouseholdId, isPersonId, moneyLineCount, type AdminStore, type CrmStore, type NoteTarget, type PreviewStore, type RemovalWrite } from "./store.js";
 
 export interface CustomersApiOptions {
@@ -36,8 +37,8 @@ export interface CustomersApiOptions {
   allowedDomains: string[];
   access: AccessListStore;
   preview: PreviewStore;
-  /** Search and the person and household pages (viewers and up). */
-  crm: CrmStore;
+  /** Search and the person and household pages (viewers and up). PR 7e: removalsChanged() refreshes the memory copy's removals. */
+  crm: CrmStore & { removalsChanged?(): Promise<void> };
   admin: AdminStore;
   log: Logger;
   /** The pseudonymization key, for removal hashes (PR 8). Read only when someone removes a person. */
@@ -46,6 +47,8 @@ export interface CustomersApiOptions {
   pageSettings?: PageSettingsStore;
   /** The official school directory (PR 7b); empty matches schools among the spellings. */
   officialSchools?: import("@dash/shared").OfficialSchool[];
+  /** PR 7e: the scheduler's warm-up call; without it, /internal/warm refuses everything. */
+  warm?: WarmDeps;
 }
 
 /** Every route lives under /customers-api, the path Firebase Hosting sends here. */
@@ -96,6 +99,16 @@ export function createCustomersApi(opts: CustomersApiOptions) {
   app.set("trust proxy", true);
   app.get("/healthz", (_req, res) => {
     res.json({ ok: true });
+  });
+
+  // The scheduler's call, before sign-in: it carries a Google ID token for a service account, not a user's.
+  app.post(`${BASE}/internal/warm`, async (req, res) => {
+    try {
+      await warmHandler(opts.warm, opts.log)(req, res);
+    } catch (err) {
+      opts.log.error("request failed", err, { route: "internal.warm" });
+      if (!res.headersSent) res.status(500).json({ error: "Something went wrong" });
+    }
   });
 
   const api = express.Router();
@@ -328,6 +341,7 @@ export function createCustomersApi(opts: CustomersApiOptions) {
     const removalId = newId("r");
     await logged(req, "remove", removalId, rows.length - 1);
     await opts.admin.addRemoval({ removalId, personId: id, by: req.customerViewer!.email, reason, sources: info.sources, rows });
+    await opts.crm.removalsChanged?.();
     const notesDeleted = await opts.admin.deleteNotesFor({ kind: "person", id, records: info.records });
     const body: CrmRemoveResponse = { removalId, sources: info.sources, identifiers: rows.length - 1, skippedShared, notesDeleted };
     res.json(body);
@@ -351,6 +365,7 @@ export function createCustomersApi(opts: CustomersApiOptions) {
       res.status(404).json({ error: "No such removal" });
       return;
     }
+    await opts.crm.removalsChanged?.();
     res.json({ removalId: id });
   });
 

@@ -38,7 +38,8 @@ import type { ActivityResult } from "../match/activity.js";
 import type { AidResult } from "../match/aid.js";
 import type { CamperSessionOut, DetailResult, MoneyLineOut, PersonBookingOut } from "../match/details.js";
 import type { BuildResult, HouseholdOut, MatchLink, PersonOut, SourceRecordOut } from "../match/build.js";
-import { keysMatch, type ParsedSearch } from "../match/search.js";
+import type { ParsedSearch } from "../match/search.js";
+import { keyIndex, searchIndex, type KeyIndex, type SortedKeys } from "./crmIndex.js";
 
 /** One row of customers_admin.access_log: who opened what, never contact details. */
 export interface AccessLogEntry {
@@ -230,41 +231,120 @@ export function shapeMember(m: CrmMember): CrmMember {
 const ROLE_ORDER = ["guardian", "camper", "other"];
 
 /** The demo warehouse for viewers: one build and its activity, in memory. */
+/** One store's lookups by id, built once (PR 7e: the API's memory copy uses this store too). */
+const groupBy = <T>(rows: T[], key: (r: T) => string) => {
+  const m = new Map<string, T[]>();
+  for (const r of rows) {
+    const k = key(r);
+    const list = m.get(k);
+    if (list) list.push(r);
+    else m.set(k, [r]);
+  }
+  return m;
+};
+
+/**
+ * The CRM from data in memory: the demo and tests, and (PR 7e) customers-api's
+ * copy of the build's tables. Everything is looked up by id or in sorted
+ * search keys, so a search or page takes milliseconds on the full database.
+ */
 export class MemoryCrmStore implements CrmStore {
+  private readonly people: Map<string, PersonOut>;
+  private readonly households: Map<string, HouseholdOut>;
+  private readonly membersOf: Map<string, BuildResult["members"]>;
+  private readonly memberships: Map<string, BuildResult["members"]>;
+  private readonly keys: KeyIndex;
+  private readonly keysOf: Map<string, BuildResult["searchKeys"]>;
+  private readonly keyHolders: Map<string, Set<string>>;
+  private readonly recordsOf: Map<string, string[]>;
+  private readonly householdRecords: Map<string, string[]>;
+  private readonly personActivity: Map<string, NonNullable<ActivityResult>["people"]>;
+  private readonly householdActivity: Map<string, NonNullable<ActivityResult>["households"]>;
+  private readonly sessionsOf: Map<string, CamperSessionOut[]>;
+  private readonly bookingsOf: Map<string, PersonBookingOut[]>;
+  private readonly moneyOf: Map<string, MoneyLineOut[]>;
+  private readonly factsOf: Map<string, DetailResult["householdFacts"][number]>;
+  private readonly aidOf: Map<string, NonNullable<AidResult>["households"]>;
+
   constructor(
-    private readonly res: BuildResult,
+    res: Pick<BuildResult, "people" | "households" | "members" | "searchKeys" | "sourceRecords">,
     private readonly activity: ActivityResult | null = null,
     private readonly aid: AidResult | null = null,
     /** Removed people's ids (the admin store's removals), hidden at once. */
     private readonly removed: () => Set<string> = () => new Set(),
     private readonly builtAt: string = new Date().toISOString(),
     private readonly details: DetailResult | null = null,
-  ) {}
+  ) {
+    this.people = new Map(res.people.map((p) => [p.personId, p]));
+    this.households = new Map(res.households.map((h) => [h.householdId, h]));
+    this.membersOf = groupBy(res.members, (m) => m.householdId);
+    this.memberships = groupBy(res.members, (m) => m.personId);
+    this.keys = keyIndex(res.searchKeys);
+    const idKeys = res.searchKeys.filter((k) => k.kind === "email" || k.kind === "phone");
+    this.keysOf = groupBy(idKeys, (k) => k.personId);
+    this.keyHolders = new Map();
+    for (const k of idKeys) {
+      const id = `${k.kind}|${k.value}`;
+      (this.keyHolders.get(id) ?? this.keyHolders.set(id, new Set()).get(id)!).add(k.personId);
+    }
+    this.recordsOf = new Map([...groupBy(res.sourceRecords, (r) => r.personId)].map(([id, rs]) => [id, rs.map(recordKey)]));
+    this.householdRecords = new Map(
+      [...groupBy(res.sourceRecords.filter((r) => r.householdIds.length === 1), (r) => r.householdIds[0]!)].map(([id, rs]) => [id, rs.map(recordKey)]),
+    );
+    // Newest season first, then business line, as the SQL orders them.
+    const activityOrder = (a: { season: number; businessLine: string }, b: { season: number; businessLine: string }) => b.season - a.season || (a.businessLine < b.businessLine ? -1 : a.businessLine > b.businessLine ? 1 : 0);
+    this.personActivity = groupBy([...(activity?.people ?? [])].sort(activityOrder), (a) => a.personId);
+    this.householdActivity = groupBy([...(activity?.households ?? [])].sort(activityOrder), (a) => a.householdId);
+    this.sessionsOf = groupBy(details?.camperSessions ?? [], (x) => x.personId);
+    this.bookingsOf = groupBy(details?.personBookings ?? [], (x) => x.personId);
+    this.moneyOf = groupBy(details?.moneyLines ?? [], (x) => x.personId);
+    this.factsOf = new Map((details?.householdFacts ?? []).map((f) => [f.householdId, f]));
+    this.aidOf = groupBy([...(aid?.households ?? [])].sort((a, b) => b.season - a.season), (h) => h.householdId);
+  }
+
+  /** Rows held, by kind (the self-check and the load log; counts only). */
+  counts() {
+    return {
+      people: this.people.size, households: this.households.size, searchKeys: Object.values(this.keys).reduce((a, k: SortedKeys) => a + k.size, 0) - this.keys.emailNoDots.size,
+      sessions: this.details?.camperSessions.length ?? 0, bookings: this.details?.personBookings.length ?? 0, moneyLines: this.details?.moneyLines.length ?? 0,
+    };
+  }
+
+  private visible(id: string, removed = this.removed()) {
+    return !removed.has(id);
+  }
+  private of<T>(m: Map<string, T[]>, ids: Iterable<string>): T[] {
+    const out: T[] = [];
+    for (const id of ids) for (const r of m.get(id) ?? []) out.push(r);
+    return out;
+  }
   /** Full detail (PR 7b) for these people. */
   private detailFor(ids: Set<string>): StoreDetail {
-    const d = this.details;
+    const sessions = this.of(this.sessionsOf, ids);
     return {
-      sessions: (d?.camperSessions ?? []).filter((x) => ids.has(x.personId)).map(toSession).sort(sessionOrder),
-      camperSeasons: camperSeasons((d?.camperSessions ?? []).filter((x) => ids.has(x.personId))),
-      bookings: (d?.personBookings ?? []).filter((b) => ids.has(b.personId)).map(toBooking).sort(bookingOrder),
+      sessions: sessions.map(toSession).sort(sessionOrder),
+      camperSeasons: camperSeasons(sessions),
+      bookings: this.of(this.bookingsOf, ids).map(toBooking).sort(bookingOrder),
     };
   }
   private householdIds(id: string) {
-    return new Set(this.res.members.filter((m) => m.householdId === id && this.visible(m.personId)).map((m) => m.personId));
-  }
-  private visible(id: string) {
-    return !this.removed().has(id);
+    const removed = this.removed();
+    return new Set((this.membersOf.get(id) ?? []).filter((m) => this.visible(m.personId, removed)).map((m) => m.personId));
   }
 
-  private refs(p: PersonOut) {
-    return this.res.members
-      .filter((m) => m.personId === p.personId)
-      .map((m) => ({ householdId: m.householdId, label: this.res.households.find((h) => h.householdId === m.householdId)?.label ?? "Household", role: m.role }))
+  private refs(personId: string) {
+    return (this.memberships.get(personId) ?? [])
+      .map((m) => ({ householdId: m.householdId, label: this.households.get(m.householdId)?.label ?? "Household", role: m.role }))
       .sort((a, b) => a.label.toLowerCase().localeCompare(b.label.toLowerCase()) || (a.householdId < b.householdId ? -1 : 1));
   }
 
   async search(s: ParsedSearch, limit = CRM_SEARCH_LIMIT) {
-    const hits = this.res.people.filter((p) => this.visible(p.personId) && keysMatch(s, this.res.searchKeys.filter((k) => k.personId === p.personId)));
+    const removed = this.removed();
+    const hits: PersonOut[] = [];
+    for (const id of searchIndex(s, this.keys)) {
+      const p = this.people.get(id);
+      if (p && this.visible(id, removed)) hits.push(p);
+    }
     // Case doesn't change the order ("de la Cruz" files under D), as in the SQL.
     const key = (p: PersonOut) => `${(p.lastName ?? "").toLowerCase()}\u0000${(p.firstName ?? "").toLowerCase()}\u0000${p.personId}`;
     hits.sort((a, b) => (key(a) < key(b) ? -1 : 1));
@@ -272,13 +352,13 @@ export class MemoryCrmStore implements CrmStore {
       total: hits.length,
       people: hits.slice(0, limit).map((p) => ({
         personId: p.personId, kind: p.kind, firstName: p.firstName, lastName: p.lastName, birthYear: p.kind === "camper" ? p.birthYear : null,
-        city: p.address?.city ?? null, state: p.address?.state ?? null, zip: p.address?.zip ?? null, sources: p.sources, households: this.refs(p),
+        city: p.address?.city ?? null, state: p.address?.state ?? null, zip: p.address?.zip ?? null, sources: p.sources, households: this.refs(p.personId),
       })),
     };
   }
 
   async personPage(id: string): Promise<CrmPersonDetail | null> {
-    const p = this.res.people.find((x) => x.personId === id);
+    const p = this.people.get(id);
     if (!p || !this.visible(id)) return null;
     const camper = p.kind === "camper";
     return {
@@ -287,21 +367,21 @@ export class MemoryCrmStore implements CrmStore {
         emails: camper ? [] : p.emails, phones: camper ? [] : p.phones, address: camper ? null : p.address,
         birthYear: camper ? p.birthYear : null, emailConsent: camper ? null : p.emailConsent, sources: p.sources,
       },
-      households: this.refs(p).map((r) => ({ ...r, memberCount: this.res.households.find((h) => h.householdId === r.householdId)?.memberCount ?? 0 })),
-      activity: (this.activity?.people ?? []).filter((a) => a.personId === id).map(({ season, businessLine, campSessions, bookings, guests }) => ({ season, businessLine, campSessions, bookings, guests })),
+      households: this.refs(id).map((r) => ({ ...r, memberCount: this.households.get(r.householdId)?.memberCount ?? 0 })),
+      activity: (this.personActivity.get(id) ?? []).map(({ season, businessLine, campSessions, bookings, guests }) => ({ season, businessLine, campSessions, bookings, guests })),
       detail: { campminderStarts: {}, ...this.detailFor(new Set([id])) },
     };
   }
 
   async householdPage(id: string): Promise<CrmHouseholdDetail | null> {
-    const h = this.res.households.find((x) => x.householdId === id);
+    const h = this.households.get(id);
     if (!h) return null;
-    const people = new Map(this.res.people.map((p) => [p.personId, p]));
-    const rows = (this.activity?.households ?? []).filter((a) => a.householdId === id);
-    const members = this.res.members
-      .filter((m) => m.householdId === id && this.visible(m.personId))
+    const rows = this.householdActivity.get(id) ?? [];
+    const removed = this.removed();
+    const members = (this.membersOf.get(id) ?? [])
+      .filter((m) => this.visible(m.personId, removed) && this.people.has(m.personId))
       .map((m) => {
-        const p = people.get(m.personId)!;
+        const p = this.people.get(m.personId)!;
         return shapeMember({ personId: p.personId, role: m.role, kind: p.kind, firstName: p.firstName, lastName: p.lastName, birthYear: p.birthYear, emails: p.emails, phones: p.phones, sources: p.sources });
       })
       .sort((a, b) => ROLE_ORDER.indexOf(a.role) - ROLE_ORDER.indexOf(b.role) || (`${a.lastName} ${a.firstName}`.toLowerCase() + a.personId < `${b.lastName} ${b.firstName}`.toLowerCase() + b.personId ? -1 : 1));
@@ -318,7 +398,7 @@ export class MemoryCrmStore implements CrmStore {
   }
 
   private facts(id: string): CrmHouseholdFacts | null {
-    const f = this.details?.householdFacts.find((x) => x.householdId === id);
+    const f = this.factsOf.get(id);
     if (!f) return null;
     return { distanceMiles: f.distanceMiles, location: f.lat !== null && f.lon !== null ? { lat: f.lat, lon: f.lon } : null, parentOccupations: f.parentOccupations, heardAbout: f.heardAbout };
   }
@@ -326,14 +406,13 @@ export class MemoryCrmStore implements CrmStore {
   async money(kind: NoteTargetKind, id: string): Promise<CrmMoneyResponse | null> {
     let ids: Set<string>;
     if (kind === "person") {
-      if (!this.res.people.some((p) => p.personId === id) || !this.visible(id)) return null;
+      if (!this.people.has(id) || !this.visible(id)) return null;
       ids = new Set([id]);
     } else {
-      if (!this.res.households.some((h) => h.householdId === id)) return null;
+      if (!this.households.has(id)) return null;
       ids = this.householdIds(id);
     }
-    const d = this.details;
-    return moneyBySeason((d?.moneyLines ?? []).filter((m) => ids.has(m.personId)), (d?.personBookings ?? []).filter((b) => ids.has(b.personId)));
+    return moneyBySeason(this.of(this.moneyOf, ids), this.of(this.bookingsOf, ids));
   }
 
   async schoolSpellings() {
@@ -342,26 +421,27 @@ export class MemoryCrmStore implements CrmStore {
 
   async noteRecords(kind: NoteTargetKind, id: string): Promise<string[] | null> {
     if (kind === "person") {
-      if (!this.res.people.some((p) => p.personId === id) || !this.visible(id)) return null;
-      return this.res.sourceRecords.filter((r) => r.personId === id).map(recordKey);
+      if (!this.people.has(id) || !this.visible(id)) return null;
+      return [...(this.recordsOf.get(id) ?? [])].sort();
     }
-    if (!this.res.households.some((h) => h.householdId === id)) return null;
-    return this.res.sourceRecords.filter((r) => r.householdIds.length === 1 && r.householdIds[0] === id).map(recordKey);
+    if (!this.households.has(id)) return null;
+    return [...(this.householdRecords.get(id) ?? [])].sort();
   }
 
   async removalInfo(id: string): Promise<RemovalInfo | null> {
-    const p = this.res.people.find((x) => x.personId === id);
+    const p = this.people.get(id);
     if (!p || !this.visible(id)) return null;
+    const mine = this.keysOf.get(id) ?? [];
     const keys = (kind: "email" | "phone") =>
-      [...new Set(this.res.searchKeys.filter((k) => k.personId === id && k.kind === kind).map((k) => k.value))].sort().map((value) => ({
-        value,
-        others: new Set(this.res.searchKeys.filter((k) => k.kind === kind && k.value === value && k.personId !== id).map((k) => k.personId)).size,
-      }));
-    return { personId: id, sources: p.sources, records: this.res.sourceRecords.filter((r) => r.personId === id).map(recordKey).sort(), emails: keys("email"), phones: keys("phone") };
+      [...new Set(mine.filter((k) => k.kind === kind).map((k) => k.value))].sort().map((value) => {
+        const holders = this.keyHolders.get(`${kind}|${value}`) ?? new Set<string>();
+        return { value, others: holders.size - (holders.has(id) ? 1 : 0) };
+      });
+    return { personId: id, sources: p.sources, records: [...(this.recordsOf.get(id) ?? [])].sort(), emails: keys("email"), phones: keys("phone") };
   }
 
   async householdAid(id: string): Promise<CrmAidRow[]> {
-    return (this.aid?.households ?? []).filter((h) => h.householdId === id).map((h) => ({ season: h.season, aid: h.cents > 0, amount: h.cents / 100, lines: h.lines }));
+    return (this.aidOf.get(id) ?? []).map((h) => ({ season: h.season, aid: h.cents > 0, amount: h.cents / 100, lines: h.lines }));
   }
 
   async aidCandidates() {
@@ -572,6 +652,14 @@ export class MemoryAdminStore implements AdminStore {
         ...n,
         versions: this.versions.filter((v) => v.noteId === n.noteId).sort((a, b) => (a.replacedAt < b.replacedAt ? 1 : -1)).map(({ noteId: _n, ...v }) => v),
       }));
+  }
+  /** Every note with the records it follows (PR 7e: the memory copy of notes). */
+  async allNotes(): Promise<Array<CrmNote & { records: string[] }>> {
+    return this.notes.map((n) => ({
+      ...n,
+      records: [...n.records],
+      versions: this.versions.filter((v) => v.noteId === n.noteId).sort((a, b) => (a.replacedAt < b.replacedAt ? 1 : -1)).map(({ noteId: _n, ...v }) => v),
+    }));
   }
   async addNote(t: NoteTarget, noteId: string, body: string, by: string) {
     this.notes.push({ noteId, targetKind: t.kind, targetId: t.id, records: [...t.records], body, createdBy: by, createdAt: this.now(), editedBy: null, editedAt: null });

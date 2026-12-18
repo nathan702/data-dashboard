@@ -4,9 +4,12 @@ import { getFirestore } from "firebase-admin/firestore";
 import { MemoryAccessList } from "./api/access.js";
 import { createCustomersApi } from "./api/app.js";
 import { BigQueryAdminStore, BigQueryCustomersStore } from "./api/bigqueryStore.js";
+import { CachedAdminStore } from "./api/cachedAdmin.js";
 import { FirestoreAccessList } from "./api/firestoreAccess.js";
 import { FirestorePageSettings, loadOfficialSchools, MemoryPageSettings } from "./api/pageSettings.js";
+import { BigQuerySnapshotSource, LiveCrmStore } from "./api/snapshot.js";
 import { MemoryAdminStore, MemoryCrmStore, MemoryPreviewStore } from "./api/store.js";
+import { googleWarmVerifier } from "./api/warm.js";
 import { DEMO_CONTACTS } from "./demo.js";
 import { makeLogger } from "./log.js";
 import { PSEUDONYMIZATION_SECRET } from "./job.js";
@@ -45,21 +48,33 @@ const demoDetails = demoPrevious ? buildDetails(demoPrevious, marts.details, dem
 const bq = demo ? null : new BigQueryCustomersStore(projectId!, location);
 const memoryAdmin = demo ? new MemoryAdminStore() : null;
 if (memoryAdmin) memoryAdmin.aidRules = demoRules;
-const admin = memoryAdmin ?? new BigQueryAdminStore(projectId!, location);
+// PR 7e: notes and financial-aid rules kept in memory (writes go to BigQuery first).
+const cachedAdmin = demo ? null : new CachedAdminStore(new BigQueryAdminStore(projectId!, location));
+const admin = memoryAdmin ?? cachedAdmin!;
 // Removals gained columns in PR 8; the tables are checked once at start (and again before any write).
 if (!demo) void admin.ensureTables().catch((err) => log.error("admin tables", err));
+// PR 7e: the CRM tables in memory, loaded at start and by the scheduler's warm-up call; BigQuery until then.
+const live = bq ? new LiveCrmStore(bq, new BigQuerySnapshotSource(bq.bq, location), admin, log) : null;
+const warmAudience = env.WARM_AUDIENCE ?? "";
+const warmCaller = env.WARM_CALLER ?? "";
+const warmUp = async () => {
+  const [out] = await Promise.all([live!.warm(), cachedAdmin!.refresh().catch((err) => log.error("admin cache", err))]);
+  return out;
+};
+if (live) void warmUp();
 const secrets = projectId ? new SecretManagerStore(projectId) : null;
 const app = createCustomersApi({
   auth: firebase && !authDisabled ? { allowedDomains, verifyIdToken: (t) => getAuth(firebase).verifyIdToken(t, true) } : null,
   allowedDomains: allowedDomains.length ? allowedDomains : ["localhost"],
   access: firebase ? new FirestoreAccessList(getFirestore(firebase)) : new MemoryAccessList({ viewers: [], sensitive: [], admins: ["dev@localhost"] }),
   preview: demoBuild ? new MemoryPreviewStore(demoBuild) : bq!,
-  crm: demoBuild ? new MemoryCrmStore(demoBuild, demoActivity, demoAid, memoryAdmin!.removedIds, undefined, demoDetails) : bq!,
+  crm: demoBuild ? new MemoryCrmStore(demoBuild, demoActivity, demoAid, memoryAdmin!.removedIds, undefined, demoDetails) : live!,
   admin,
   log,
   hashKey: async () => (demo ? demoKey : secrets?.get(PSEUDONYMIZATION_SECRET)),
   pageSettings: firebase && !demo ? new FirestorePageSettings(getFirestore(firebase)) : new MemoryPageSettings(),
   officialSchools: demo ? [] : loadOfficialSchools(),
+  warm: live && warmAudience && warmCaller ? { verify: googleWarmVerifier(warmAudience, warmCaller), run: warmUp } : undefined,
 });
 
 const port = Number(env.PORT ?? 8081);
