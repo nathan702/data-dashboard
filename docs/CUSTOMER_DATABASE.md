@@ -850,6 +850,12 @@ instance cold). Decisions made while building:
   booleans only. The tests write the demo build exactly as the build loads
   it, read it back as `tabledata.list` returns it, and require identical
   answers.
+- *First deploy (PR 7e fix):* the copy loaded in 36 s using about 590 MB of
+  heap, and memory answered the self-check's searches in 6 ms against
+  7.8 s for BigQuery. Everything matched except the build time shown on
+  Settings → Financial aid: `tabledata.list` returns it with fractions of a
+  second, the BigQuery store in whole seconds. The copy now rounds it the
+  same way, and the tests write the build time with fractions.
 
 **PR 9 · Always/never merge rules** (only if the preview showed the need).
 

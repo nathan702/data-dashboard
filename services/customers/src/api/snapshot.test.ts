@@ -25,7 +25,9 @@ import { MemoryAdminStore, MemoryCrmStore, MemoryPreviewStore, type CrmStore } f
  * from the build.
  */
 const KEY = "k".repeat(40);
-const BUILT_AT = "2026-12-18T15:00:00.000Z";
+/** As the build writes it (with fractions), and as the BigQuery store returns it (whole seconds). */
+const BUILT_AT = "2026-12-18T15:00:00.123Z";
+const BUILT_AT_SHOWN = "2026-12-18T15:00:00Z";
 
 async function demo() {
   const build = buildMatches(DEMO_CONTACTS, new Map());
@@ -133,10 +135,10 @@ describe("the memory copy (PR 7e)", () => {
     const d = await demo();
     const data = await loadSnapshot(new FakeSource(d.tables));
     expect(data).not.toBeNull();
-    expect(data!.builtAt).toBe(BUILT_AT);
+    expect(data!.builtAt).toBe(BUILT_AT_SHOWN);
     expect(data!.rows.people).toBe(d.build.people.length);
     const none = () => new Set<string>();
-    const direct = new MemoryCrmStore(d.build, d.activity, d.aid, none, BUILT_AT, d.details);
+    const direct = new MemoryCrmStore(d.build, d.activity, d.aid, none, BUILT_AT_SHOWN, d.details);
     const copy = new MemoryCrmStore(data!.build, data!.activity, data!.aid, none, data!.builtAt, data!.details);
     const same = async (f: (s: CrmStore) => Promise<unknown>) => expect(sameAs(await f(copy), await f(direct))).toBe(true);
     for (const q of QUERIES) {
@@ -164,7 +166,7 @@ describe("the memory copy (PR 7e)", () => {
   it("answers from BigQuery until loaded, then from memory; a removal hides the person at once", async () => {
     const d = await demo();
     const admin = new MemoryAdminStore();
-    const direct = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT, d.details);
+    const direct = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT_SHOWN, d.details);
     let fallbackCalls = 0;
     const fallback = new Proxy(direct, {
       get(t, k, r) {
@@ -244,7 +246,7 @@ describe("the deploy self-check of the memory copy (PR 7e)", () => {
   it("passes when memory and the tables agree, logging counts and booleans only", async () => {
     const d = await demo();
     const lines: string[] = [];
-    const crm = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT, d.details);
+    const crm = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT_SHOWN, d.details);
     expect(await checkSnapshot({ source: new FakeSource(d.tables), crm, admin: new MemoryAdminStore() }, ids(d), makeLogger((l) => lines.push(l)))).toBe(true);
     const all = lines.join("\n").toLowerCase();
     expect(all).toMatch(/memory searches/);
@@ -255,7 +257,7 @@ describe("the deploy self-check of the memory copy (PR 7e)", () => {
 
   it("fails when the copy reads a table differently", async () => {
     const d = await demo();
-    const crm = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT, d.details);
+    const crm = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT_SHOWN, d.details);
     const { householdId } = ids(d);
     const tables = { ...d.tables, household_members: d.tables.household_members!.filter((r) => r.household_id !== householdId) };
     expect(await checkSnapshot({ source: new FakeSource(tables), crm, admin: new MemoryAdminStore() }, ids(d), makeLogger(() => {}))).toBe(false);

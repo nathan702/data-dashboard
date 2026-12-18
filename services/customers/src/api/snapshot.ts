@@ -56,6 +56,12 @@ const str = (v: unknown) => {
   const p = plain(v);
   return p === null || p === undefined ? null : String(p);
 };
+/** A time as the BigQuery store formats it (FORMAT_TIMESTAMP '%Y-%m-%dT%H:%M:%SZ'): whole seconds; tabledata.list gives fractions. */
+export const isoSeconds = (v: string | null) => {
+  if (v === null) return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? v : d.toISOString().replace(/\.\d+Z$/, "Z");
+};
 const num = (v: unknown) => {
   const p = plain(v);
   return p === null || p === undefined ? null : Number(p);
@@ -204,7 +210,7 @@ export async function loadSnapshot(source: SnapshotSource): Promise<SnapshotData
   };
   return {
     version,
-    builtAt: str(t.aid_candidates![0]?.built_at) ?? version,
+    builtAt: isoSeconds(str(t.aid_candidates![0]?.built_at)) ?? version,
     build: { people, households, members, searchKeys, sourceRecords },
     activity,
     aid,

@@ -407,7 +407,7 @@ How the copy is doing (Cloud Shell; prints load status, timings and counts
 only):
 
 ```bash
-gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="customers-api" AND jsonPayload.message="crm copy"' --limit=10 --format=json | jq -r '.[] | .timestamp + "  " + (.jsonPayload | [.status, "ms=" + (.ms | tostring), "heapMb=" + (.heapMb | tostring), "people=" + (.people | tostring)] | join("  "))'
+gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="customers-api" AND jsonPayload.message="crm copy"' --limit=10 --format=json | jq -r '.[] | select(.jsonPayload != null) | .timestamp + "  " + (.jsonPayload | [.status, "ms=" + (.ms | tostring), "heapMb=" + (.heapMb | tostring), "people=" + (.people | tostring)] | join("  "))'
 ```
 
 The scheduler job's last runs (prints times and status codes only):
