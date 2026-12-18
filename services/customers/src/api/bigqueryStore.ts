@@ -56,7 +56,7 @@ type Params = Record<string, string | number | boolean | string[]>;
 // Parameter names avoid BigQuery's reserved words (LIMIT, ROWS, AT, HASH…).
 const TYPES: Record<string, string | string[]> = {
   id: "STRING", page_limit: "INT64", page_offset: "INT64", reason: "STRING",
-  key_value: "STRING", email_prefix: "STRING", first_names: ["STRING"], first_prefix: "STRING", last_name: "STRING", last_prefix: "BOOL",
+  key_value: "STRING", email_prefix: "STRING", first_names: ["STRING"], first_prefix: "STRING", last_name: "STRING", last_prefix: "BOOL", whole_last: "STRING",
 };
 /** customers_admin, where removals live (the API reads them to hide removed people at once). */
 const ADMIN_DATASET = "customers_admin";
@@ -263,7 +263,7 @@ export class BigQueryPreviewStore implements PreviewStore {
       this.query(
         `SELECT m.person_id, m.role, p.kind, p.first_name, p.last_name, p.sources, p.record_count
          FROM ${this.t("household_members")} m JOIN ${this.t("people")} p USING (person_id)
-         WHERE m.household_id = @id ORDER BY m.role, p.last_name, p.first_name, m.person_id`,
+         WHERE m.household_id = @id ORDER BY m.role, LOWER(p.last_name), LOWER(p.first_name), m.person_id`,
         { id },
       ),
       this.query(this.sourceRecordSql("@id IN UNNEST(household_ids)"), { id }),
@@ -343,9 +343,11 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
       case "name": {
         const first = `SELECT person_id FROM ${keys} WHERE kind = 'first' AND (value IN UNNEST(@first_names) OR (@first_prefix != '' AND STARTS_WITH(value, @first_prefix)))`;
         const last = `SELECT person_id FROM ${keys} WHERE kind = 'last' AND (value = @last_name OR (@last_prefix AND STARTS_WITH(value, @last_name)))`;
+        // All the words as one last name ("de la", "de la cruz"): the whole last-name key, or its start.
+        const whole = `SELECT person_id FROM ${keys} WHERE kind = 'last' AND @whole_last != '' AND STARTS_WITH(value, @whole_last)`;
         return {
-          sql: `${first} ${s.either ? "UNION DISTINCT" : "INTERSECT DISTINCT"} ${last}`,
-          params: { first_names: s.first, first_prefix: s.firstPrefix, last_name: s.last, last_prefix: s.lastPrefix },
+          sql: `(${first} ${s.either ? "UNION DISTINCT" : "INTERSECT DISTINCT"} ${last}) UNION DISTINCT (${whole})`,
+          params: { first_names: s.first, first_prefix: s.firstPrefix, last_name: s.last, last_prefix: s.lastPrefix, whole_last: s.wholeLast },
         };
       }
     }
@@ -358,7 +360,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
     const out = await this.query(
       `WITH hits AS (${hits.sql}),
        hh AS (
-         SELECT m.person_id, ARRAY_AGG(STRUCT(h.household_id AS household_id, h.label AS label, m.role AS role) ORDER BY h.label, h.household_id) AS households
+         SELECT m.person_id, ARRAY_AGG(STRUCT(h.household_id AS household_id, h.label AS label, m.role AS role) ORDER BY LOWER(h.label), h.household_id) AS households
          FROM ${this.t("household_members")} m JOIN ${this.t("households")} h USING (household_id)
          WHERE m.person_id IN (SELECT person_id FROM hits)
          GROUP BY m.person_id
@@ -369,7 +371,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
          WHERE TRUE ${hidden}
        )
        SELECT (SELECT COUNT(*) FROM f) AS total,
-         ARRAY(SELECT AS STRUCT * FROM f ORDER BY last_name, first_name, person_id LIMIT @page_limit) AS page_rows`,
+         ARRAY(SELECT AS STRUCT * FROM f ORDER BY LOWER(last_name), LOWER(first_name), person_id LIMIT @page_limit) AS page_rows`,
       { ...hits.params, page_limit: limit },
     );
     const rows = (out[0]?.page_rows as Row[] | undefined) ?? [];
@@ -394,7 +396,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
       ),
       this.query(
         `SELECT h.household_id, h.label, m.role, h.member_count FROM ${this.t("household_members")} m JOIN ${this.t("households")} h USING (household_id)
-         WHERE m.person_id = @id ORDER BY h.label, h.household_id`,
+         WHERE m.person_id = @id ORDER BY LOWER(h.label), h.household_id`,
         { id },
       ),
       (await this.has("person_activity"))
@@ -527,7 +529,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
         `SELECT m.person_id, m.role, p.kind, p.first_name, p.last_name, p.birth_year, p.emails, p.phones, p.sources
          FROM ${this.t("household_members")} m JOIN ${this.t("people")} p USING (person_id)
          WHERE m.household_id = @id ${hidden}
-         ORDER BY CASE m.role WHEN 'guardian' THEN 0 WHEN 'camper' THEN 1 ELSE 2 END, p.last_name, p.first_name, m.person_id`,
+         ORDER BY CASE m.role WHEN 'guardian' THEN 0 WHEN 'camper' THEN 1 ELSE 2 END, LOWER(p.last_name), LOWER(p.first_name), m.person_id`,
         { id },
       ),
       (await this.has("household_activity"))
@@ -745,6 +747,18 @@ export class BigQueryAdminStore implements AdminStore {
               WHERE action = @action ORDER BY opened_at DESC LIMIT @page_limit`,
       params: { action, page_limit: limit },
       types: { action: "STRING", page_limit: "INT64" },
+      location: this.location,
+    });
+    return (rows as Row[]).map((r) => ({ at: String(r.opened_at), email: String(r.email), action: String(r.action), targetId: str(r.target_id) || null, rowCount: num(r.row_count) }));
+  }
+
+  async listAccessLog(filter: { email?: string; action?: string }, limit: number) {
+    const [rows] = await this.bq.query({
+      query: `SELECT ${TS("opened_at")} AS opened_at, email, action, target_id, row_count FROM \`${this.dataset}.${this.name("access_log")}\`
+              WHERE NOT STARTS_WITH(action, 'selfcheck') AND (@who = '' OR email = @who) AND (@action = '' OR action = @action)
+              ORDER BY opened_at DESC LIMIT @page_limit`,
+      params: { who: filter.email ?? "", action: filter.action ?? "", page_limit: limit },
+      types: { who: "STRING", action: "STRING", page_limit: "INT64" },
       location: this.location,
     });
     return (rows as Row[]).map((r) => ({ at: String(r.opened_at), email: String(r.email), action: String(r.action), targetId: str(r.target_id) || null, rowCount: num(r.row_count) }));

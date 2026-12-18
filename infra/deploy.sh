@@ -212,7 +212,7 @@ if [ "$CUST_API_OK" != skipped ]; then
   # Through the website, as a browser would call it, with no sign-in: must be refused (401).
   UNSIGNED=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "https://$PROJECT_ID.web.app/customers-api/me" 2>/dev/null || echo 000)
   if [ "$CUST_API_OK" = 1 ] && [ "$UNSIGNED" = 401 ]; then
-    echo "   ok    customer database: API queries run (preview, search incl. email prefixes, person and household pages, notes, removals, financial aid, detail, money with bookings, schools), access log streams, unsigned requests refused"
+    echo "   ok    customer database: API queries run (preview, search incl. email prefixes, person and household pages, notes, removals, financial aid, detail, money with bookings, schools, access log page), access log streams, unsigned requests refused"
   elif [ "$CUST_API_OK" != 1 ]; then
     echo "   FAIL  customer database: API queries — Logs: Cloud Run → Jobs → customers-api-check → the latest execution"
     FAILED=1

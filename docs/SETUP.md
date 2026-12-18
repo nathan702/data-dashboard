@@ -341,7 +341,8 @@ household pages with their source records and the links made or refused,
 now at `/crm/preview`) and the **Access** page, where they edit the list.
 Every search, list or page opened is written to the access log (who, when,
 which list or id, how many rows; for a search, what kind it was, never what
-was typed; never contact details). Errors are logged scrubbed: Cloud Run →
+was typed; never contact details). Admins read it on **Access → Access log**
+(the latest 500 entries, filtered by person or by what they did). Errors are logged scrubbed: Cloud Run →
 Services → customers-api → Logs. Every deploy runs its self-check
 (`customers-api-check` job: every query, including each kind of search and
 both pages on the real tables, the note, removal and financial-aid queries,

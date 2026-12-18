@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { DEMO_CONTACTS } from "../demo.js";
 import { buildMatches } from "./build.js";
-import { keysMatch, parseSearch, type ParsedSearch } from "./search.js";
+import type { ContactRecord } from "../types.js";
+import { keysMatch, parseSearch, searchKeys, type ParsedSearch } from "./search.js";
 
 const res = buildMatches(DEMO_CONTACTS, new Map());
 const parsed = (q: string): ParsedSearch => {
@@ -58,6 +59,21 @@ describe("search keys, normalized like matching", () => {
     expect(parsed("202.555.0102")).toMatchObject({ kind: "phone" });
     expect(parsed("J.R. Smith")).toMatchObject({ kind: "name" });
     expect(parsed("J.R.")).toMatchObject({ kind: "name" });
+  });
+
+  it("finds a last name of several words typed on its own (\"de la\", \"de la cruz\")", () => {
+    const keys = searchKeys(
+      [{ source: "campminder", sourceId: "x1", kind: "customer", firstName: "Maria", lastName: "de la Cruz", emails: [], phones: [], address: null } as unknown as ContactRecord],
+      () => "p_1",
+    );
+    const hit = (q: string) => {
+      const p = parseSearch(q);
+      return p.ok && keysMatch(p.search, keys);
+    };
+    for (const q of ["de la", "De La Cruz", "de la cr", "cruz", "Maria Cruz", "Maria de la Cruz", "de la Cruz, Maria"]) expect(hit(q), q).toBe(true);
+    for (const q of ["la de", "Maria Lopez", "de lo"]) expect(hit(q), q).toBe(false);
+    // "Last, First": the first name isn't read as part of a last name.
+    expect(parsed("de la Cruz, Maria")).toMatchObject({ wholeLast: "" });
   });
 
   it("asks to keep typing while a phone, ZIP or address is incomplete", () => {

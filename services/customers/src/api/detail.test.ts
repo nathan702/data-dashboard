@@ -170,4 +170,22 @@ describe("person and household detail (PR 7b)", () => {
     expect(m.seasons[0]!.bookings).toBe(6.5);
     expect(moneyLineCount(m)).toBe(4);
   });
+
+  it("shows admins the access log (Access → Access log), filtered by person or action, and logs opening it", async () => {
+    const s = setup();
+    await request(s.app).post("/customers-api/search").set("Authorization", `Bearer t:${VIEWER}`).send({ q: "Brightwater" });
+    await s.get(`/household/${s.household("campminder:cm-1001")}`);
+    expect((await s.get("/access-log", VIEWER)).status).toBe(403);
+    expect((await s.get("/access-log", SENSITIVE)).status).toBe(403);
+    const all = (await s.get("/access-log")).body as { rows: Array<{ email: string; action: string; targetId: string | null; rowCount: number }> };
+    expect(all.rows.map((r) => r.action)).toEqual(["household_page", "search"]);
+    expect(all.rows[1]).toMatchObject({ email: VIEWER, targetId: "name" });
+    const mine = (await s.get(`/access-log?email=${encodeURIComponent(VIEWER)}`)).body as typeof all;
+    expect(mine.rows.map((r) => r.action)).toEqual(["search"]);
+    const pages = (await s.get("/access-log?action=household_page")).body as typeof all;
+    expect(pages.rows.every((r) => r.action === "household_page")).toBe(true);
+    // Opening it is logged; the search text never appears.
+    expect(s.admin.log.filter((e) => e.action === "access_log_view")).toHaveLength(3);
+    expect(JSON.stringify(all)).not.toContain("Brightwater");
+  });
 });

@@ -1,6 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, NavLink } from "react-router-dom";
 import {
+  ACCESS_LOG_ACTION_LABELS,
+  ACCESS_LOG_LIMIT,
+  CRM_SEARCH_KIND_LABELS,
+  type CrmSearchKind,
   AID_RULE_KIND_LABELS,
   NOTE_MAX_LENGTH,
   REMOVAL_REASON_LABELS,
@@ -14,6 +18,7 @@ import {
 } from "@dash/shared";
 import { timeAgo } from "../lib/format";
 import {
+  useAccessLog,
   canSeeSensitive,
   useAddNote,
   useAidSettings,
@@ -384,6 +389,9 @@ export function AccessNav() {
       <NavLink to="/crm/access/removals" className={({ isActive }) => (isActive ? "active" : "")}>
         Removals
       </NavLink>
+      <NavLink to="/crm/access/log" className={({ isActive }) => (isActive ? "active" : "")}>
+        Access log
+      </NavLink>
     </div>
   );
 }
@@ -424,6 +432,77 @@ export function RemovalsPage() {
           {undo.error && <div className="badge-none">{undo.error.message}</div>}
           <p className="hint">Undo deletes the removal's hashes; ingestion then reads the sources again in full. Opening this list and each undo are written to the access log.</p>
         </>
+      )}
+    </Page>
+  );
+}
+
+// ---- Access → Access log (admins) ----
+
+const fullTime = new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" });
+
+/** What a row opened: a link for a person or household, a search's kind, or the id. */
+function LogTarget({ action, targetId }: { action: string; targetId: string | null }) {
+  if (!targetId) return <>–</>;
+  if (action === "search") return <>by {CRM_SEARCH_KIND_LABELS[targetId as CrmSearchKind] ?? targetId}</>;
+  if (/^p_[0-9a-f]+$/.test(targetId)) return <Link to={action === "person" ? `/crm/preview/person/${targetId}` : `/crm/person/${targetId}`}>a person</Link>;
+  if (/^h_[0-9a-f]+$/.test(targetId)) return <Link to={action === "household" ? `/crm/preview/household/${targetId}` : `/crm/household/${targetId}`}>a household</Link>;
+  return <span className="muted">{targetId}</span>;
+}
+
+export function AccessLogPage() {
+  const [email, setEmail] = useState("");
+  const [action, setAction] = useState("");
+  const { data, error, isFetching } = useAccessLog(email, action);
+  const people = useMemo(() => [...new Set((data?.rows ?? []).map((r) => r.email))].sort(), [data]);
+  return (
+    <Page title="Access" note="Who opened what in the CRM, newest first. Never contact details or what was typed in a search.">
+      <AccessNav />
+      <div className="card save-form access-log-filters">
+        <label className="field">
+          <span className="field-label">Person</span>
+          <select value={email} onChange={(e) => setEmail(e.target.value)}>
+            <option value="">Everyone</option>
+            {[...new Set([...people, ...(email ? [email] : [])])].map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">What</span>
+          <select value={action} onChange={(e) => setAction(e.target.value)}>
+            <option value="">Everything</option>
+            {Object.entries(ACCESS_LOG_ACTION_LABELS).map(([k, label]) => (
+              <option key={k} value={k}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <Problem error={error} />
+      {data && (
+        <div className={isFetching ? "search-pending" : undefined}>
+          <SimpleTable head={["When", "Who", "What", "Opened", "Rows#"]} empty={data.rows.length === 0}>
+            {data.rows.map((r, i) => (
+              <tr key={`${r.at}|${i}`}>
+                <td title={fullTime.format(new Date(r.at))}>{timeAgo(r.at)}</td>
+                <td>{r.email}</td>
+                <td>{ACCESS_LOG_ACTION_LABELS[r.action] ?? r.action.replace(/_/g, " ")}</td>
+                <td>
+                  <LogTarget action={r.action} targetId={r.targetId} />
+                </td>
+                <td className="num">{n(r.rowCount)}</td>
+              </tr>
+            ))}
+          </SimpleTable>
+          <p className="hint">
+            The latest {n(ACCESS_LOG_LIMIT)} entries{email || action ? " that match" : ""}. Rows: people a search found, members of a household, lines of Money, notes listed… Kept a year. Opening this page is
+            written to the log too.
+          </p>
+        </div>
       )}
     </Page>
   );
