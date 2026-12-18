@@ -381,10 +381,8 @@ season table and one tab per business line (Camp, Haunted Forest, Events…),
 as the dashboard separates them; Money lists FareHarbor bookings by business
 line under each season. Access-log rows are streamed into BigQuery, so a
 search or page no longer waits on a query job; each deploy streams one row
-(action `selfcheck_stream`) to check it. customers-api still scales to zero,
-so the first request after a quiet spell takes a few seconds longer. To keep
-one instance warm (about $10–15 a month), change `--min-instances=0` to `1`
-for customers-api in `infra/deploy.sh`.
+(action `selfcheck_stream`) to check it. customers-api still scales to zero
+(PR 7e keeps it warm in working hours; see below).
 
 How much the CRM costs in BigQuery, last 7 days (prints query kinds, counts
 and bytes only; short queries that ran without a job aren't listed, and the
@@ -392,6 +390,30 @@ first 1 TiB a month is free):
 
 ```bash
 bq query --use_legacy_sql=false --location=US --format=pretty 'SELECT statement_type, COUNT(*) AS jobs, ROUND(AVG(total_bytes_billed)/1e6, 1) AS avg_mb_billed, ROUND(SUM(total_bytes_billed)/POW(1024,4)*6.25, 4) AS est_usd_before_free_tier FROM `region-us`.INFORMATION_SCHEMA.JOBS_BY_PROJECT WHERE creation_time > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY) AND user_email LIKE "customers-api@%" GROUP BY statement_type ORDER BY jobs DESC'
+```
+
+**The CRM in memory** (PR 7e). customers-api keeps a copy of the CRM tables
+in memory, so search and pages answer in well under a second. Cloud
+Scheduler's `customers-warm` job keeps it loaded every 10 minutes, Monday to
+Friday 8:00–19:50 Eastern. To change the hours, edit `CUSTOMERS_WARM_HOURS`
+(cron hours, e.g. `7-21`) and `CUSTOMERS_WARM_DAYS` (e.g. `1-6` adds
+Saturday) in `infra/config.sh`; the next deploy updates the job. Outside those
+hours the first request after a quiet spell takes a few seconds and is
+answered from BigQuery while the copy loads. To keep it warm around the
+clock (about $15–25 a month at 2 GiB), change `--min-instances=0` to `1` for
+customers-api in `infra/deploy.sh`.
+
+How the copy is doing (Cloud Shell; prints load status, timings and counts
+only):
+
+```bash
+gcloud logging read 'resource.type="cloud_run_revision" AND resource.labels.service_name="customers-api" AND jsonPayload.message="crm copy"' --limit=10 --format=json | jq -r '.[] | .timestamp + "  " + (.jsonPayload | [.status, "ms=" + (.ms | tostring), "heapMb=" + (.heapMb | tostring), "people=" + (.people | tostring)] | join("  "))'
+```
+
+The scheduler job's last runs (prints times and status codes only):
+
+```bash
+gcloud scheduler jobs describe customers-warm --location=us-east1 --format='value(state,schedule,lastAttemptTime,status.code)'
 ```
 
 Check from Cloud Shell (prints counts only):

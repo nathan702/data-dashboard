@@ -17,3 +17,7 @@ CAMPMINDER_SHEET_ID="12_XrzB1Qhv9SJH5lZ5uy5sfL-zI6ykGhtmjEomddbCI"
 CAMPMINDER_HISTORY_SHEET_ID="19NuOxcVlp9svYARGRI-1Sx5W79_hyTfOQ0oV80BY4k0"
 # HubSpot deal property holding the program/event date (internal name, e.g. "program_date"); empty = use the close date.
 HUBSPOT_SERVICE_DATE_PROPERTY="start_datetime"
+# Customer database: when Cloud Scheduler keeps customers-api's memory copy warm (every 10 minutes,
+# America/New_York). Hours are cron hours: "8-19" runs 8:00 to 19:50. Days: 1-5 is Monday to Friday.
+CUSTOMERS_WARM_HOURS="8-19"
+CUSTOMERS_WARM_DAYS="1-5"

@@ -780,20 +780,29 @@ export class BigQueryAdminStore implements AdminStore {
   private static readonly TARGET_TYPES = { note_kind: "STRING", id: "STRING", records: ["STRING"] };
 
   async listNotes(t: NoteTarget): Promise<CrmNote[]> {
+    return (await this.readNotes(this.noteMatch(), { note_kind: t.kind, id: t.id, records: t.records }, BigQueryAdminStore.TARGET_TYPES)).map(({ records: _r, ...n }) => n);
+  }
+
+  /** Every note with the records it follows (PR 7e: customers-api keeps them in memory). */
+  async allNotes() {
+    return this.readNotes("TRUE", {}, {}, 100_000);
+  }
+
+  private async readNotes(where: string, params: Record<string, unknown>, types: Record<string, ParamType>, limit = 500) {
     const rows = await this.q(
-      `WITH n AS (SELECT * FROM ${this.t("notes")} WHERE ${this.noteMatch()}),
+      `WITH n AS (SELECT * FROM ${this.t("notes")} WHERE ${where}),
        v AS (
          SELECT note_id, ARRAY_AGG(STRUCT(body, written_by, ${TS("written_at")} AS written_at, ${TS("replaced_at")} AS replaced_at) ORDER BY replaced_at DESC) AS versions
          FROM ${this.t("note_versions")} WHERE note_id IN (SELECT note_id FROM n) GROUP BY note_id
        )
-       SELECT n.note_id, n.target_kind, n.target_id, n.body, n.created_by, ${TS("n.created_at")} AS created_at, n.edited_by, ${TS("n.edited_at")} AS edited_at, v.versions
-       FROM n LEFT JOIN v USING (note_id) ORDER BY n.created_at DESC LIMIT 500`,
-      { note_kind: t.kind, id: t.id, records: t.records },
-      BigQueryAdminStore.TARGET_TYPES,
+       SELECT n.note_id, n.target_kind, n.target_id, n.source_ids, n.body, n.created_by, ${TS("n.created_at")} AS created_at, n.edited_by, ${TS("n.edited_at")} AS edited_at, v.versions
+       FROM n LEFT JOIN v USING (note_id) ORDER BY n.created_at DESC LIMIT ${limit}`,
+      params,
+      types,
     );
     return rows.map((r) => ({
-      noteId: String(r.note_id), targetKind: r.target_kind === "household" ? "household" : "person", targetId: String(r.target_id ?? ""), body: String(r.body ?? ""),
-      createdBy: str(r.created_by), createdAt: str(r.created_at), editedBy: str(r.edited_by), editedAt: str(r.edited_at),
+      noteId: String(r.note_id), targetKind: (r.target_kind === "household" ? "household" : "person") as NoteTargetKind, targetId: String(r.target_id ?? ""), body: String(r.body ?? ""),
+      createdBy: str(r.created_by), createdAt: str(r.created_at), editedBy: str(r.edited_by), editedAt: str(r.edited_at), records: arr(r.source_ids),
       versions: (Array.isArray(r.versions) ? (r.versions as Row[]) : []).map((v) => ({ body: String(v.body ?? ""), writtenBy: str(v.written_by), writtenAt: str(v.written_at), replacedAt: String(v.replaced_at ?? "") })),
     }));
   }
