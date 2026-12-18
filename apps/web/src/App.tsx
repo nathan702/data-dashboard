@@ -1,3 +1,4 @@
+import { HubspotPreviewPage } from "./pages/CrmHubspotPreview";
 import { MyNotifications } from "./pages/MyNotifications";
 import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate, useParams } from "react-router-dom";
 import { Layout } from "./components/Layout";
@@ -85,6 +86,7 @@ function Gate() {
         <Route path="preview" element={<AdminOnlyCrm><CustomersHome /></AdminOnlyCrm>} />
         <Route path="preview/person/:id" element={<AdminOnlyCrm><PersonPage /></AdminOnlyCrm>} />
         <Route path="preview/household/:id" element={<AdminOnlyCrm><HouseholdPage /></AdminOnlyCrm>} />
+        <Route path="preview/hubspot" element={<AdminOnlyCrm><HubspotPreviewPage /></AdminOnlyCrm>} />
         <Route path="preview/:view" element={<AdminOnlyCrm><PreviewListPage /></AdminOnlyCrm>} />
         <Route path="access" element={<AdminOnlyCrm><AccessPage /></AdminOnlyCrm>} />
         <Route path="access/removals" element={<AdminOnlyCrm><RemovalsPage /></AdminOnlyCrm>} />

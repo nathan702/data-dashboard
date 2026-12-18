@@ -49,6 +49,9 @@ export const MATCH_RULE_LABELS: Record<string, string> = {
   household_address: "Household: same address and last name",
   household_phone: "Household: shared phone, same last name",
   household_email: "Household: email shared by different first names",
+  // PR 10b: HubSpot.
+  child_camper: "HubSpot child who is a Campminder camper",
+  household_parent: "Household: HubSpot parent and child",
 };
 
 export const KEPT_APART_REASON_LABELS: Record<string, string> = {
@@ -274,6 +277,8 @@ export interface CrmPersonDetail {
   activity: CrmActivityRow[];
   /** PR 7b: camp sessions, what Campminder says per season, FareHarbor bookings. */
   detail: CrmDetail;
+  /** PR 10b: programs, schools, waiver date and job title from HubSpot (empty until it's turned on). */
+  hubspot: CrmHubspotItem[];
 }
 
 export interface CrmMember {
@@ -408,6 +413,8 @@ export const ACCESS_LOG_ACTION_LABELS: Record<string, string> = {
   aid_rules_update: "Changed financial aid rules",
   hubspot_settings: "Opened Settings → HubSpot",
   hubspot_settings_update: "Changed HubSpot settings",
+  hubspot_preview: "Opened Match preview → HubSpot",
+  hubspot_switch: "Turned HubSpot on or off",
   remove: "Removed a person",
   remove_undo: "Undid a removal",
   removals_list: "Opened Removals",
@@ -769,3 +776,76 @@ export const CRM_HUBSPOT_COUNT_LABELS: Record<string, string> = {
   marketing_unknown: "Marketing OK: blank or other",
   with_birth_date: "With a birth date",
 };
+
+// ---- PR 10b: HubSpot preview, switch and person page ----
+
+/** A person page's HubSpot facts: programs (taken part in, or only signed for), schools, waiver date, job title. */
+export const CRM_HUBSPOT_ITEM_KINDS = ["program", "signer_only", "waiver", "company", "job_title"] as const;
+export type CrmHubspotItemKind = (typeof CRM_HUBSPOT_ITEM_KINDS)[number];
+export const CRM_HUBSPOT_ITEM_LABELS: Record<CrmHubspotItemKind, string> = {
+  program: "Program",
+  signer_only: "Signed the waiver for",
+  waiver: "Waiver signed",
+  company: "School",
+  job_title: "Job title",
+};
+export interface CrmHubspotItem {
+  kind: CrmHubspotItemKind;
+  /** Program or school name, or the job title. */
+  name: string | null;
+  /** Program date, or the date the waiver contact was added to HubSpot (YYYY-MM-DD). */
+  date: string | null;
+}
+
+/** Lists on Match preview → HubSpot. */
+export const HUBSPOT_PREVIEW_VIEWS = [
+  "joins_person", "bridges_people", "new_person", "joins_household", "bridges_households", "new_household", "guarded_parent", "refused_link", "backwards_link",
+] as const;
+export type HubspotPreviewView = (typeof HUBSPOT_PREVIEW_VIEWS)[number];
+export const HUBSPOT_PREVIEW_VIEW_LABELS: Record<HubspotPreviewView, string> = {
+  joins_person: "Join someone already here",
+  bridges_people: "Make two people here one",
+  new_person: "New people",
+  joins_household: "Join a household here",
+  bridges_households: "Make two households here one",
+  new_household: "New households",
+  guarded_parent: "Parents of more than 10 (not used)",
+  refused_link: "Family links not used (too many last names)",
+  backwards_link: "Family links that look backwards",
+};
+
+export interface CrmHubspotPreviewItem {
+  kind: HubspotPreviewView;
+  rule: string | null;
+  hubspotIds: string[];
+  hubspotName: string | null;
+  hubspotKind: string | null;
+  /** The person or household here today (without HubSpot), when there is one. */
+  personId: string | null;
+  personName: string | null;
+  householdId: string | null;
+  householdLabel: string | null;
+  n: number | null;
+}
+
+export interface CrmHubspotSwitch {
+  on: boolean;
+  setBy: string | null;
+  setAt: string | null;
+}
+
+export interface CrmHubspotPreviewResponse {
+  /** When the build that made this preview ran; null before there is one. */
+  builtAt: string | null;
+  /** Whether that build had HubSpot on (the switch takes effect at the next build). */
+  builtWith: "on" | "off" | null;
+  switch: CrmHubspotSwitch;
+  stats: Array<{ metric: string; dimension: string; value: number }>;
+  view: HubspotPreviewView;
+  page: number;
+  pageSize: number;
+  total: number;
+  items: CrmHubspotPreviewItem[];
+}
+
+export const HUBSPOT_PREVIEW_PAGE_SIZE = 50;

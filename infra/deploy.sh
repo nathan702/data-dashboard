@@ -131,8 +131,8 @@ CUST_BUILD_SA="customers-build@$PROJECT_ID.iam.gserviceaccount.com"
 BUILD_OK=1
 if gcloud iam service-accounts describe "$CUST_BUILD_SA" >/dev/null 2>&1; then
   gcloud run jobs deploy customers-build --image="$REPO/customers:$TAG" --region="$REGION" \
-    --service-account="$CUST_BUILD_SA" --task-timeout=1800 --max-retries=0 --memory=2Gi \
-    --command=node --args=services/customers/dist/job.js,build --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,BQ_LOCATION=$BQ_LOCATION"
+    --service-account="$CUST_BUILD_SA" --task-timeout=1800 --max-retries=0 --memory=4Gi \
+    --command=node --args=services/customers/dist/job.js,build --set-env-vars="GCP_PROJECT_ID=$PROJECT_ID,BQ_LOCATION=$BQ_LOCATION,NODE_OPTIONS=--max-old-space-size=3500"
   gcloud run jobs add-iam-policy-binding customers-build --region="$REGION" \
     --member="serviceAccount:$SCHED_SA" --role=roles/run.invoker >/dev/null
   BUILD_URI="https://run.googleapis.com/v2/projects/$PROJECT_ID/locations/$REGION/jobs/customers-build:run"
@@ -218,7 +218,7 @@ elif [ "$CUSTOMERS_OK" = 0 ]; then
   FAILED=1
 fi
 if [ "$BUILD_OK" = 1 ]; then
-  echo "   ok    customer database: matching build queries and loads run, activity, financial aid and detail counts match the marts, removals applied, HubSpot lists copied (customers)"
+  echo "   ok    customer database: matching build queries and loads run, activity, financial aid and detail counts match the marts, removals applied, HubSpot lists copied (customers), HubSpot family links and switch read, HubSpot preview and person rows written"
 elif [ "$BUILD_OK" = 0 ]; then
   echo "   FAIL  customer database: matching build — Logs: Cloud Run → Jobs → customers-build → the build-selfcheck execution"
   FAILED=1
@@ -233,7 +233,7 @@ if [ "$CUST_API_OK" != skipped ]; then
   WARM_DIRECT=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -X POST "$CUST_API_URL/customers-api/internal/warm" 2>/dev/null || echo 000)
   WARM_SITE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -X POST -H "Authorization: Bearer not-a-token" "https://$PROJECT_ID.web.app/customers-api/internal/warm" 2>/dev/null || echo 000)
   if [ "$CUST_API_OK" = 1 ] && [ "$UNSIGNED" = 401 ] && [ "$WARM_DIRECT" = 401 ] && [ "$WARM_SITE" = 401 ]; then
-    echo "   ok    customer database: API queries run (preview, search incl. email prefixes, person and household pages, notes, removals, financial aid, detail, money with bookings, schools, access log page, HubSpot settings), access log streams, memory copy loads and matches BigQuery, unsigned requests and warm-up calls refused"
+    echo "   ok    customer database: API queries run (preview, search incl. email prefixes, person and household pages, notes, removals, financial aid, detail, money with bookings, schools, access log page, HubSpot settings, HubSpot preview and switch), access log streams, memory copy loads and matches BigQuery, unsigned requests and warm-up calls refused"
   elif [ "$CUST_API_OK" != 1 ]; then
     echo "   FAIL  customer database: API queries or the memory copy — Logs: Cloud Run → Jobs → customers-api-check → the latest execution"
     FAILED=1

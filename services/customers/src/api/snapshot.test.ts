@@ -1,12 +1,13 @@
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import { DEMO_CONTACTS, demoSecrets } from "../demo.js";
+import { DEMO_CONTACTS, DEMO_HUBSPOT, demoSecrets } from "../demo.js";
 import { makeLogger } from "../log.js";
 import { buildActivity } from "../match/activity.js";
 import { buildAid } from "../match/aid.js";
 import { BigQueryBuildStore, SCHEMAS } from "../match/bigqueryBuildStore.js";
 import { buildMatches } from "../match/build.js";
 import { buildDetails } from "../match/details.js";
+import { hubspotPersonItems } from "../match/hubspot.js";
 import { keysMatch, parseSearch, type ParsedSearch } from "../match/search.js";
 import { demoMarts } from "../match/store.js";
 import { MemoryAccessList } from "./access.js";
@@ -30,12 +31,15 @@ const BUILT_AT = "2026-12-18T15:00:00.123Z";
 const BUILT_AT_SHOWN = "2026-12-18T15:00:00Z";
 
 async function demo() {
-  const build = buildMatches(DEMO_CONTACTS, new Map());
+  // HubSpot on (PR 10b), so person pages have a HubSpot section to compare.
+  const build = buildMatches([...DEMO_CONTACTS, ...DEMO_HUBSPOT.records], new Map(), undefined, DEMO_HUBSPOT.familyLinks);
   const previous = new Map(build.sourceRecords.map((r) => [`${r.source}:${r.sourceId}`, { personId: r.personId, householdIds: r.householdIds }]));
   const marts = demoMarts(KEY);
   const activity = buildActivity(previous, marts.camp, marts.bookings, KEY);
   const aid = buildAid(previous, marts.aidCredits, [{ kind: "category", value: "Financial Aid" }], KEY);
   const details = buildDetails(previous, marts.details, KEY);
+  const facts = [...DEMO_CONTACTS, ...DEMO_HUBSPOT.records].filter((r) => r.source === "hubspot").map((r) => ({ contactId: r.sourceId, kind: r.kind, addedAt: r.addedAt ?? null, jobTitle: r.jobTitle ?? null }));
+  const hubspot = hubspotPersonItems(previous, { facts, links: DEMO_HUBSPOT.links, companies: DEMO_HUBSPOT.companies, programs: DEMO_HUBSPOT.programs });
 
   // The build's own rows, as it would load them into BigQuery.
   const tables: Record<string, Record<string, unknown>[]> = {};
@@ -47,7 +51,8 @@ async function demo() {
   await writer.writeActivity(activity, BUILT_AT);
   await writer.writeAid(aid, BUILT_AT);
   await writer.writeDetails(details, BUILT_AT);
-  return { build, activity, aid, details, tables };
+  await writer.writeHubspotPeople(hubspot, BUILT_AT);
+  return { build, activity, aid, details, hubspot, tables };
 }
 
 /** tabledata.list's shapes: only the columns asked for, dates and times as { value }, repeated fields never null. */
@@ -138,8 +143,8 @@ describe("the memory copy (PR 7e)", () => {
     expect(data!.builtAt).toBe(BUILT_AT_SHOWN);
     expect(data!.rows.people).toBe(d.build.people.length);
     const none = () => new Set<string>();
-    const direct = new MemoryCrmStore(d.build, d.activity, d.aid, none, BUILT_AT_SHOWN, d.details);
-    const copy = new MemoryCrmStore(data!.build, data!.activity, data!.aid, none, data!.builtAt, data!.details);
+    const direct = new MemoryCrmStore(d.build, d.activity, d.aid, none, BUILT_AT_SHOWN, d.details, d.hubspot);
+    const copy = new MemoryCrmStore(data!.build, data!.activity, data!.aid, none, data!.builtAt, data!.details, data!.hubspot);
     const same = async (f: (s: CrmStore) => Promise<unknown>) => expect(sameAs(await f(copy), await f(direct))).toBe(true);
     for (const q of QUERIES) {
       const p = parseSearch(q);
@@ -147,6 +152,8 @@ describe("the memory copy (PR 7e)", () => {
       const [a, b] = await Promise.all([copy.search(p.search, 50), direct.search(p.search, 50)]);
       expect(a, q).toEqual(b); // order included
     }
+    expect(d.hubspot.length).toBeGreaterThan(4);
+    expect((await copy.personPage(d.hubspot[0]!.personId))!.hubspot.length).toBeGreaterThan(0);
     for (const p of d.build.people) {
       await same((s) => s.personPage(p.personId));
       await same((s) => s.money("person", p.personId));
@@ -166,7 +173,7 @@ describe("the memory copy (PR 7e)", () => {
   it("answers from BigQuery until loaded, then from memory; a removal hides the person at once", async () => {
     const d = await demo();
     const admin = new MemoryAdminStore();
-    const direct = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT_SHOWN, d.details);
+    const direct = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT_SHOWN, d.details, d.hubspot);
     let fallbackCalls = 0;
     const fallback = new Proxy(direct, {
       get(t, k, r) {
@@ -277,7 +284,7 @@ describe("the deploy self-check of the memory copy (PR 7e)", () => {
   it("passes when memory and the tables agree, logging counts and booleans only", async () => {
     const d = await demo();
     const lines: string[] = [];
-    const crm = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT_SHOWN, d.details);
+    const crm = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT_SHOWN, d.details, d.hubspot);
     expect(await checkSnapshot({ source: new FakeSource(d.tables), crm, admin: new MemoryAdminStore() }, ids(d), makeLogger((l) => lines.push(l)))).toBe(true);
     const all = lines.join("\n").toLowerCase();
     expect(all).toMatch(/memory searches/);
@@ -288,7 +295,7 @@ describe("the deploy self-check of the memory copy (PR 7e)", () => {
 
   it("fails when the copy reads a table differently", async () => {
     const d = await demo();
-    const crm = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT_SHOWN, d.details);
+    const crm = new MemoryCrmStore(d.build, d.activity, d.aid, () => new Set(), BUILT_AT_SHOWN, d.details, d.hubspot);
     const { householdId } = ids(d);
     const tables = { ...d.tables, household_members: d.tables.household_members!.filter((r) => r.household_id !== householdId) };
     expect(await checkSnapshot({ source: new FakeSource(tables), crm, admin: new MemoryAdminStore() }, ids(d), makeLogger(() => {}))).toBe(false);

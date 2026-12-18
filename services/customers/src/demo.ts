@@ -1,4 +1,6 @@
 import type { HubspotCatalogRow } from "./api/store.js";
+import type { FamilyLink } from "./match/build.js";
+import type { HubspotCompany, HubspotLink, HubspotProgram } from "./sources/hubspot.js";
 import type { ContactRecord } from "./types.js";
 
 /**
@@ -37,6 +39,55 @@ export const DEMO_CONTACTS: ContactRecord[] = [
   { source: "hubspot", sourceId: "hs-4101", kind: "org_contact", firstName: "Dana", lastName: "Whitlock", emails: ["office@example-school.org"], phones: ["202-555-0190"], address: addr("1 School House Road", null, "20837") },
   { source: "hubspot", sourceId: "hs-4102", kind: "org_contact", firstName: "Lee", lastName: "Marchetti", emails: ["office@example-school.org"], phones: ["202-555-0190"], address: addr("1 School House Road", null, "20837") },
 ];
+
+/**
+ * Made-up HubSpot families (PR 10b), kept apart from DEMO_CONTACTS so HubSpot's
+ * preview has something to show: Juni is the Brightwaters' camper Juniper
+ * (merged through her mother's Campminder household), the Delgados are new to
+ * Calleva, and a teacher is labelled parent of a whole class (guarded).
+ */
+const HS_CLASS = Array.from({ length: 11 }, (_, i) => `hs-63${String(i).padStart(2, "0")}`);
+export const DEMO_HUBSPOT: {
+  records: ContactRecord[];
+  familyLinks: FamilyLink[];
+  links: HubspotLink[];
+  companies: HubspotCompany[];
+  programs: HubspotProgram[];
+} = {
+  records: [
+    { source: "hubspot", sourceId: "hs-6001", kind: "guardian", firstName: "Alexandra", lastName: "Brightwater", emails: ["alex.brightwater@example.com"], phones: [], address: null, emailConsent: true, addedAt: "2026-05-02T14:00:00.000Z" },
+    { source: "hubspot", sourceId: "hs-6002", kind: "participant", firstName: "Juni", lastName: "Brightwater", emails: [], phones: [], address: null, birthYear: 2016, addedAt: "2026-05-02T14:00:00.000Z" },
+    { source: "hubspot", sourceId: "hs-6101", kind: "guardian", firstName: "Rosa", lastName: "Delgado", emails: ["rosa.delgado@example.net"], phones: ["202-555-0161"], address: null, emailConsent: false, addedAt: "2026-06-10T13:30:00.000Z" },
+    { source: "hubspot", sourceId: "hs-6102", kind: "participant", firstName: "Tomas", lastName: "Delgado", emails: [], phones: [], address: null, birthYear: 2014, addedAt: "2026-06-10T13:30:00.000Z" },
+    { source: "hubspot", sourceId: "hs-6300", kind: "guardian", firstName: "Pat", lastName: "Kowalski", emails: ["pat.kowalski@example-school.org"], phones: [], address: null },
+    ...HS_CLASS.slice(1).map((id, i): ContactRecord => ({ source: "hubspot", sourceId: id, kind: "participant", firstName: `Student${i + 1}`, lastName: `Classmate${i + 1}`, emails: [], phones: [], address: null })),
+    { source: "hubspot", sourceId: "hs-6401", kind: "org_contact", firstName: "Lena", lastName: "Fairbanks", emails: ["lena.fairbanks@example-school.org"], phones: [], address: null, jobTitle: "Science teacher" },
+  ],
+  familyLinks: [
+    { parent: "hubspot:hs-6001", child: "hubspot:hs-6002" },
+    { parent: "hubspot:hs-6101", child: "hubspot:hs-6102" },
+    ...HS_CLASS.slice(1).map((id) => ({ parent: "hubspot:hs-6300", child: `hubspot:${id}` })),
+    { parent: "hubspot:hs-6300", child: "hubspot:hs-6001" },
+  ],
+  links: [
+    { contactId: "hs-6001", toType: "contact", toId: "hs-6002", relation: "parent_of", labelIds: ["USER_DEFINED:1"] },
+    { contactId: "hs-6002", toType: "contact", toId: "hs-6001", relation: "child_of", labelIds: ["USER_DEFINED:1"] },
+    { contactId: "hs-6101", toType: "contact", toId: "hs-6102", relation: "parent_of", labelIds: ["USER_DEFINED:1"] },
+    { contactId: "hs-6102", toType: "contact", toId: "hs-6101", relation: "child_of", labelIds: ["USER_DEFINED:1"] },
+    { contactId: "hs-6002", toType: "deal", toId: "d-801", relation: "program", labelIds: [] },
+    { contactId: "hs-6001", toType: "deal", toId: "d-801", relation: "signer_only", labelIds: ["USER_DEFINED:9"] },
+    { contactId: "hs-6102", toType: "deal", toId: "d-802", relation: "program", labelIds: [] },
+    { contactId: "hs-6101", toType: "deal", toId: "d-802", relation: "signer_only", labelIds: ["USER_DEFINED:9"] },
+    { contactId: "hs-6401", toType: "company", toId: "c-901", relation: "company", labelIds: [] },
+    { contactId: "hs-6401", toType: "deal", toId: "d-803", relation: "program", labelIds: [] },
+  ],
+  companies: [{ companyId: "c-901", name: "Example Elementary School" }],
+  programs: [
+    { dealId: "d-801", name: "Spring Pond Study", date: "2026-05-16", pipeline: "programs" },
+    { dealId: "d-802", name: "Summer Bird Walk", date: "2026-06-20", pipeline: "programs" },
+    { dealId: "d-803", name: "Grade 4 Field Trip", date: "2026-10-08", pipeline: "schools" },
+  ],
+};
 
 /**
  * Made-up mart rows for the demo warehouse, as marts.fct_campminder_enrollments
@@ -111,10 +162,11 @@ export const DEMO_CREDITS: Array<{ personId: string | null; season: number; type
 /** Every name, email and phone in the demo data, for checking logs never contain them. */
 export function demoSecrets(): string[] {
   const out = new Set<string>();
-  for (const r of DEMO_CONTACTS) {
-    for (const v of [r.firstName, r.lastName, ...r.emails, ...r.phones, r.address?.line1]) if (v) out.add(v);
+  for (const r of [...DEMO_CONTACTS, ...DEMO_HUBSPOT.records]) {
+    for (const v of [r.firstName, r.lastName, ...r.emails, ...r.phones, r.address?.line1, r.jobTitle]) if (v) out.add(v);
     for (const p of r.phones) out.add(p.replace(/\D/g, "").slice(-10));
   }
+  for (const v of [...DEMO_HUBSPOT.companies.map((c) => c.name), ...DEMO_HUBSPOT.programs.map((p) => p.name)]) if (v) out.add(v);
   return [...out];
 }
 

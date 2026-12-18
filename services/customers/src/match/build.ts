@@ -28,6 +28,15 @@ import { searchKeys, type SearchKey } from "./search.js";
  * Guards: role addresses (info@…), excluded domains / emails / phones /
  * addresses (Settings), and any identifier seen with more than
  * `maxLastNames` different last names are left out of matching.
+ *
+ * HubSpot (PR 10b): a Parent/Guardian ↔ Child link puts the two in one
+ * household (rule household_parent), whatever their last names, never past
+ * `maxLastNames`; a parent labelled for more than MAX_CHILDREN_PER_PARENT
+ * children is guarded and none of their links is used. A HubSpot child who is
+ * a Campminder camper (same Campminder household as a parent or a shared
+ * email, compatible first name, same last name, same birth year or none on
+ * one side) is one person with them (rule child_camper), only when exactly
+ * one camper fits.
  */
 
 export interface MatchSettings {
@@ -49,8 +58,24 @@ export const DEFAULT_SETTINGS: MatchSettings = {
   excludedAddresses: [],
 };
 
-export type PersonRule = "email" | "phone_name" | "address_name";
-export type HouseholdRule = "household_address" | "household_phone" | "household_email";
+export type PersonRule = "email" | "phone_name" | "address_name" | "child_camper";
+export type HouseholdRule = "household_parent" | "household_address" | "household_phone" | "household_email";
+
+/** A parent labelled for more children than this is guarded: none of their links is used. */
+export const MAX_CHILDREN_PER_PARENT = 10;
+
+/** A Parent/Guardian ↔ Child link between two source records (`source:source_id`). */
+export interface FamilyLink {
+  parent: string;
+  child: string;
+}
+
+/** What became of a family link: used to join households, already one, guarded parent, refused (too many last names), or a record not in the build. */
+export type FamilyLinkStatus = "joined" | "same_household" | "guarded" | "refused" | "missing";
+
+export interface FamilyLinkOut extends FamilyLink {
+  status: FamilyLinkStatus;
+}
 
 export interface MatchLink {
   a: string;
@@ -149,6 +174,8 @@ export interface BuildResult {
   stats: Stat[];
   /** What the CRM's search box can find each person by (search.ts). */
   searchKeys: SearchKey[];
+  /** PR 10b: each family link given to the build, with what became of it. */
+  familyLinks: FamilyLinkOut[];
 }
 
 const KIND_RANK: PersonKind[] = ["camper", "guardian", "customer", "participant", "org_contact"];
@@ -232,7 +259,12 @@ export function stableIds(
   return { ids, changes };
 }
 
-export function buildMatches(records: ContactRecord[], previous: Map<string, PreviousIds>, settings: MatchSettings = DEFAULT_SETTINGS): BuildResult {
+export function buildMatches(
+  records: ContactRecord[],
+  previous: Map<string, PreviousIds>,
+  settings: MatchSettings = DEFAULT_SETTINGS,
+  familyLinks: FamilyLink[] = [],
+): BuildResult {
   const stats: Stat[] = [];
   const stat = (metric: string, dimension: string, value: number) => stats.push({ metric, dimension, value });
   const excludedDomains = new Set(settings.excludedEmailDomains.map((d) => d.toLowerCase().replace(/^@/, "")));
@@ -343,7 +375,77 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
   const emailShared = personPass(byEmail, "email", () => true);
   personPass(byPhone, "phone_name", bothNamed);
   personPass(byAddr, "address_name", (a, b) => bothNamed(a, b) && lastNamesMatch(a.last, b.last));
-  for (const rule of ["email", "phone_name", "address_name"]) {
+
+  // Family links (PR 10b): guard parents of too many children, then pair up the records.
+  const nodeOf = new Map(nodes.map((n, i) => [n.key, i]));
+  const childrenOf = new Map<string, Set<string>>();
+  for (const l of familyLinks) childrenOf.set(l.parent, (childrenOf.get(l.parent) ?? new Set()).add(l.child));
+  const seenLinks = new Set<string>();
+  const family: Array<FamilyLinkOut & { p: number; c: number }> = [];
+  for (const l of familyLinks) {
+    const k = `${l.parent}|${l.child}`;
+    if (seenLinks.has(k) || l.parent === l.child) continue;
+    seenLinks.add(k);
+    const p = nodeOf.get(l.parent);
+    const c = nodeOf.get(l.child);
+    const status: FamilyLinkStatus = p === undefined || c === undefined ? "missing" : childrenOf.get(l.parent)!.size > MAX_CHILDREN_PER_PARENT ? "guarded" : "joined";
+    family.push({ parent: l.parent, child: l.child, status, p: p ?? -1, c: c ?? -1 });
+  }
+  stat("family_links", "guarded_parents", [...childrenOf.values()].filter((s) => s.size > MAX_CHILDREN_PER_PARENT).length);
+
+  // A HubSpot child who is a Campminder camper: one person, when exactly one camper fits.
+  const campersByHousehold = new Map<string, number[]>();
+  nodes.forEach((n, i) => {
+    if (n.r.kind !== "camper" || !n.r.sourceHouseholdId) return;
+    const h = n.r.sourceHouseholdId.replace(/:F2$/, "");
+    const list = campersByHousehold.get(h);
+    if (list) list.push(i);
+    else campersByHousehold.set(h, [i]);
+  });
+  if (campersByHousehold.size && family.length) {
+    const members = new Map<number, number[]>();
+    nodes.forEach((_, i) => {
+      const root = uf.find(i);
+      const list = members.get(root);
+      if (list) list.push(i);
+      else members.set(root, [i]);
+    });
+    const homesOf = (i: number) => new Set(members.get(uf.find(i))!.map((j) => nodes[j]!.r.sourceHouseholdId?.replace(/:F2$/, "")).filter((h): h is string => !!h));
+    const ties = new Map<number, Set<number>>();
+    const tie = (child: number, other: number) => ties.set(child, (ties.get(child) ?? new Set()).add(other));
+    for (const f of family) if (f.status === "joined") tie(f.c, f.p);
+    for (const [x, y] of emailShared) {
+      tie(x, y);
+      tie(y, x);
+    }
+    let made = 0;
+    let ambiguous = 0;
+    for (const [c, others] of ties) {
+      const child = nodes[c]!;
+      if (child.r.source !== "hubspot" || child.r.kind !== "participant" || !child.first) continue;
+      if (members.get(uf.find(c))!.some((j) => nodes[j]!.r.kind === "camper")) continue;
+      const homes = new Set<string>();
+      for (const o of others) for (const h of homesOf(o)) homes.add(h);
+      const fits = new Set<number>();
+      for (const h of homes)
+        for (const k of campersByHousehold.get(h) ?? []) {
+          const camper = nodes[k]!;
+          const years = child.r.birthYear && camper.r.birthYear ? child.r.birthYear === camper.r.birthYear : true;
+          if (years && firstNamesCompatible(child.first, camper.first) && lastNamesMatch(child.last, camper.last)) fits.add(uf.find(k));
+        }
+      if (fits.size > 1) ambiguous++;
+      if (fits.size !== 1) continue;
+      const k = members.get([...fits][0]!)![0]!;
+      if (!compatibleGroups(c, k)) continue;
+      join(k, c);
+      links.push({ a: nodes[k]!.key, b: child.key, rule: "child_camper", blocked: false, reason: null });
+      ruleCount.set("child_camper", (ruleCount.get("child_camper") ?? 0) + 1);
+      made++;
+    }
+    stat("family_links", "child_camper_ambiguous", ambiguous);
+    if (made) stat("family_links", "child_camper", made);
+  }
+  for (const rule of ["email", "phone_name", "address_name", "child_camper"]) {
     stat("person_links", rule, ruleCount.get(rule) ?? 0);
     stat("blocked_links", rule, blockedCount.get(rule) ?? 0);
   }
@@ -381,22 +483,34 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
     for (const i of g) if (nodes[i]!.last) for (const h of personHh[p]!) hhNames.get(h)!.add(nodes[i]!.last);
   });
   const hhRuleCount = new Map<string, number>();
-  const hhJoin = (x: number, y: number, rule: HouseholdRule) => {
+  const hhJoin = (x: number, y: number, rule: HouseholdRule): "joined" | "same" | "blocked" => {
     // A camper's two homes (and any two people's) join only through these rules, by their first household.
     const hx = huf.find(personHh[personIdx.get(x)!]![0]!);
     const hy = huf.find(personHh[personIdx.get(y)!]![0]!);
-    if (hx === hy) return;
+    if (hx === hy) return "same";
     const merged = new Set([...hhNames.get(hx)!, ...hhNames.get(hy)!]);
     if (merged.size > settings.maxLastNames) {
       block(nodes[x]!, nodes[y]!, rule, "too_many_last_names");
-      return;
+      return "blocked";
     }
     const root = huf.union(hx, hy);
     hhNames.set(root, merged);
     links.push({ a: nodes[x]!.key, b: nodes[y]!.key, rule, blocked: false, reason: null });
     hhRuleCount.set(rule, (hhRuleCount.get(rule) ?? 0) + 1);
+    return "joined";
   };
   const inHouseholds = (i: number) => nodes[i]!.r.kind !== "org_contact";
+  // Labelled links first: they're the surest, and come first under the last-name limit.
+  for (const f of family) {
+    if (f.status !== "joined") continue;
+    if (!inHouseholds(f.p) || !inHouseholds(f.c)) {
+      f.status = "refused";
+      continue;
+    }
+    const r = hhJoin(f.p, f.c, "household_parent");
+    f.status = r === "joined" ? "joined" : r === "same" ? "same_household" : "refused";
+  }
+  for (const s of ["joined", "same_household", "guarded", "refused", "missing"] as const) if (family.length) stat("family_links", s, family.filter((f) => f.status === s).length);
   const householdPass = (m: Map<string, number[]>, rule: HouseholdRule) => {
     for (const idxs of m.values()) {
       const xs = idxs.filter(inHouseholds);
@@ -410,7 +524,7 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
   householdPass(byAddr, "household_address");
   householdPass(byPhone, "household_phone");
   for (const [x, y] of emailShared) if (inHouseholds(x) && inHouseholds(y)) hhJoin(x, y, "household_email");
-  for (const rule of ["household_address", "household_phone", "household_email"]) {
+  for (const rule of ["household_parent", "household_address", "household_phone", "household_email"]) {
     stat("household_links", rule, hhRuleCount.get(rule) ?? 0);
     stat("blocked_links", rule, blockedCount.get(rule) ?? 0);
   }
@@ -527,5 +641,6 @@ export function buildMatches(records: ContactRecord[], previous: Map<string, Pre
   const personOfRecord = new Map(sourceRecords.map((r) => [`${r.source}:${r.sourceId}`, r.personId]));
   const keys = searchKeys(nodes.map((n) => n.r), (r) => personOfRecord.get(`${r.source}:${r.sourceId}`));
 
-  return { sourceRecords, people, households, members, links, idChanges: [...pIds.changes, ...hIds.changes], guards, stats, searchKeys: keys };
+  const familyOut: FamilyLinkOut[] = family.map(({ parent, child, status }) => ({ parent, child, status }));
+  return { sourceRecords, people, households, members, links, idChanges: [...pIds.changes, ...hIds.changes], guards, stats, searchKeys: keys, familyLinks: familyOut };
 }

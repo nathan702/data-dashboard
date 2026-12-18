@@ -216,3 +216,76 @@ describe("preview statistics", () => {
     expect(JSON.stringify(res.stats)).not.toMatch(/example|Brightwater|555/);
   });
 });
+
+describe("HubSpot family links (PR 10b)", () => {
+  const cm = (over: Partial<ContactRecord> & { sourceId: string }) => rec({ source: "campminder", sourceHouseholdId: "hh-1", lastName: "Smith", ...over });
+  const hs = (over: Partial<ContactRecord> & { sourceId: string }) => rec({ source: "hubspot", ...over });
+  const base = [
+    cm({ sourceId: "cm-1", kind: "guardian", firstName: "Jane", emails: ["jane@example.com"] }),
+    cm({ sourceId: "person:2", kind: "camper", firstName: "Samuel", birthYear: 2015 }),
+    hs({ sourceId: "10", kind: "guardian", firstName: "Jane", lastName: "Smith", emails: ["jane@example.com"] }),
+    hs({ sourceId: "11", kind: "participant", firstName: "Sammy", lastName: "Smith", birthYear: 2015 }),
+    hs({ sourceId: "20", kind: "guardian", firstName: "Ola", lastName: "Nwosu", emails: ["ola@example.com"] }),
+    hs({ sourceId: "21", kind: "participant", firstName: "Kemi", lastName: "Adeyemi" }),
+  ];
+  const links = [
+    { parent: "hubspot:10", child: "hubspot:11" },
+    { parent: "hubspot:20", child: "hubspot:21" },
+  ];
+
+  it("merges a HubSpot child with the one camper who fits, through the parent's Campminder household", () => {
+    const res = buildMatches(base, new Map(), DEFAULT_SETTINGS, links);
+    expect(personOf(res, "hubspot:11")).toBe(personOf(res, "campminder:person:2"));
+    expect(res.people.find((p) => p.personId === personOf(res, "hubspot:11"))!.kind).toBe("camper");
+    expect(res.links.some((l) => l.rule === "child_camper" && !l.blocked)).toBe(true);
+    expect(stat(res, "person_links", "child_camper")).toBe(1);
+  });
+
+  it("doesn't merge a child whose birth year differs, or without links", () => {
+    const older = base.map((r) => (r.sourceId === "11" ? { ...r, birthYear: 2013 } : r));
+    expect(personOf(buildMatches(older, new Map(), DEFAULT_SETTINGS, links), "hubspot:11")).not.toBe(personOf(buildMatches(older, new Map(), DEFAULT_SETTINGS, links), "campminder:person:2"));
+    const none = buildMatches(base, new Map());
+    expect(personOf(none, "hubspot:11")).not.toBe(personOf(none, "campminder:person:2"));
+    expect(none.familyLinks).toEqual([]);
+  });
+
+  it("doesn't pick between two campers who both fit", () => {
+    const twins = [...base, cm({ sourceId: "person:3", kind: "camper", firstName: "Sam", birthYear: 2015 })];
+    const res = buildMatches(twins, new Map(), DEFAULT_SETTINGS, links);
+    expect(personOf(res, "hubspot:11")).not.toBe(personOf(res, "campminder:person:2"));
+    expect(personOf(res, "hubspot:11")).not.toBe(personOf(res, "campminder:person:3"));
+    expect(stat(res, "family_links", "child_camper_ambiguous")).toBe(1);
+  });
+
+  it("puts parent and child in one household whatever their last names", () => {
+    const res = buildMatches(base, new Map(), DEFAULT_SETTINGS, links);
+    expect(householdsOf(res, "hubspot:21")).toEqual(householdsOf(res, "hubspot:20"));
+    expect(res.familyLinks.find((l) => l.parent === "hubspot:20")!.status).toBe("joined");
+    expect(stat(res, "household_links", "household_parent")).toBeGreaterThanOrEqual(1);
+  });
+
+  it("guards a parent labelled for more than 10 children", () => {
+    const kids = Array.from({ length: 11 }, (_, i) => hs({ sourceId: `3${i}`, kind: "participant", firstName: `Kid${i}`, lastName: `L${i}` }));
+    const teacher = hs({ sourceId: "30x", kind: "guardian", firstName: "Pat", lastName: "Lee" });
+    const res = buildMatches([...base, teacher, ...kids], new Map(), DEFAULT_SETTINGS, kids.map((k) => ({ parent: "hubspot:30x", child: `hubspot:${k.sourceId}` })));
+    expect(res.familyLinks.every((l) => l.status === "guarded")).toBe(true);
+    expect(householdsOf(res, "hubspot:30")).not.toEqual(householdsOf(res, "hubspot:30x"));
+    expect(stat(res, "family_links", "guarded_parents")).toBe(1);
+  });
+
+  it("never joins past the last-name limit, and reports links to records not in the build", () => {
+    const many = [
+      ...base,
+      hs({ sourceId: "40", kind: "guardian", firstName: "A", lastName: "One", phones: ["2025550199"] }),
+      hs({ sourceId: "41", kind: "customer", firstName: "B", lastName: "One", phones: ["2025550199"] }),
+      hs({ sourceId: "42", kind: "participant", firstName: "C", lastName: "Two" }),
+      hs({ sourceId: "43", kind: "participant", firstName: "D", lastName: "Three" }),
+      hs({ sourceId: "44", kind: "participant", firstName: "E", lastName: "Four" }),
+    ];
+    const fl = ["42", "43", "44", "99"].map((c) => ({ parent: "hubspot:40", child: `hubspot:${c}` }));
+    const res = buildMatches(many, new Map(), DEFAULT_SETTINGS, fl);
+    const by = (c: string) => res.familyLinks.find((l) => l.child === `hubspot:${c}`)!.status;
+    expect([by("42"), by("43"), by("44")]).toEqual(["joined", "joined", "refused"]);
+    expect(by("99")).toBe("missing");
+  });
+});

@@ -36,7 +36,16 @@ import {
   type CrmHubspotCatalog,
   type CrmHubspotSettings,
   DEFAULT_CRM_HUBSPOT_SETTINGS,
+  CRM_HUBSPOT_ITEM_KINDS,
+  HUBSPOT_PREVIEW_PAGE_SIZE,
+  type CrmHubspotItem,
+  type CrmHubspotItemKind,
+  type CrmHubspotPreviewItem,
+  type CrmHubspotPreviewResponse,
+  type CrmHubspotSwitch,
+  type HubspotPreviewView,
 } from "@dash/shared";
+import type { HubspotPreview, PersonHubspotItem } from "../match/hubspot.js";
 import type { ActivityResult } from "../match/activity.js";
 import type { AidResult } from "../match/aid.js";
 import type { CamperSessionOut, DetailResult, MoneyLineOut, PersonBookingOut } from "../match/details.js";
@@ -73,7 +82,46 @@ export interface PreviewStore {
   household(id: string): Promise<PreviewHouseholdDetail | null>;
   /** PR 10: HubSpot's lists and the last read's counts (customers.hubspot_catalog), for Settings → HubSpot. */
   hubspotCatalog(): Promise<CrmHubspotCatalog>;
+  /** PR 10b: what HubSpot changes (customers.hubspot_preview and its items), one page of one list. */
+  hubspotPreview(view: HubspotPreviewView, page: number): Promise<HubspotPreviewPage>;
 }
+
+/** Match preview → HubSpot as the stores give it; the API adds the switch. */
+export type HubspotPreviewPage = Omit<CrmHubspotPreviewResponse, "switch">;
+
+/** A person page's HubSpot items: programs newest first, then the rest. */
+export function toHubspotItems(rows: Array<{ kind: string; name: string | null; date: string | null }>): CrmHubspotItem[] {
+  const rank = (k: string) => CRM_HUBSPOT_ITEM_KINDS.indexOf(k as CrmHubspotItemKind);
+  return rows
+    .filter((r) => rank(r.kind) >= 0)
+    .map((r) => ({ kind: r.kind as CrmHubspotItemKind, name: r.name, date: r.date }))
+    .sort((a, b) => rank(a.kind) - rank(b.kind) || (b.date ?? "").localeCompare(a.date ?? "") || (a.name ?? "").localeCompare(b.name ?? ""));
+}
+
+/** The preview's counts and one page of a list, from what the build wrote. */
+export function hubspotPreviewPage(preview: HubspotPreview | null, builtAt: string | null, view: HubspotPreviewView, page: number): HubspotPreviewPage {
+  const stats = preview?.stats ?? [];
+  const state = stats.find((s) => s.metric === "state");
+  const items = (preview?.items ?? []).filter((i) => i.itemKind === view).sort(previewItemOrder);
+  const start = (page - 1) * HUBSPOT_PREVIEW_PAGE_SIZE;
+  return {
+    builtAt: preview ? builtAt : null,
+    builtWith: state ? (state.dimension === "on" ? "on" : "off") : null,
+    stats: stats.filter((s) => s.metric !== "state").map(({ metric, dimension, value }) => ({ metric, dimension, value })),
+    view,
+    page,
+    pageSize: HUBSPOT_PREVIEW_PAGE_SIZE,
+    total: items.length,
+    items: items.slice(start, start + HUBSPOT_PREVIEW_PAGE_SIZE).map(toPreviewItem),
+  };
+}
+/** Name, then the first HubSpot id: the same order as the BigQuery store's ORDER BY. */
+export const previewItemOrder = (a: Pick<CrmHubspotPreviewItem, "hubspotName" | "hubspotIds">, b: Pick<CrmHubspotPreviewItem, "hubspotName" | "hubspotIds">) =>
+  (a.hubspotName ?? "").toLowerCase().localeCompare((b.hubspotName ?? "").toLowerCase()) || (a.hubspotIds[0] ?? "").localeCompare(b.hubspotIds[0] ?? "");
+const toPreviewItem = (i: HubspotPreview["items"][number]): CrmHubspotPreviewItem => ({
+  kind: i.itemKind, rule: i.rule, hubspotIds: i.hubspotIds, hubspotName: i.hubspotName, hubspotKind: i.hubspotKind,
+  personId: i.personId, personName: i.personName, householdId: i.householdId, householdLabel: i.householdLabel, n: i.n,
+});
 
 /**
  * What viewers see (PR 7): search, and the person and household pages, from
@@ -270,6 +318,7 @@ export class MemoryCrmStore implements CrmStore {
   private readonly moneyOf: Map<string, MoneyLineOut[]>;
   private readonly factsOf: Map<string, DetailResult["householdFacts"][number]>;
   private readonly aidOf: Map<string, NonNullable<AidResult>["households"]>;
+  private readonly hubspotOf: Map<string, PersonHubspotItem[]>;
 
   constructor(
     res: Pick<BuildResult, "people" | "households" | "members" | "searchKeys" | "sourceRecords">,
@@ -279,6 +328,8 @@ export class MemoryCrmStore implements CrmStore {
     private readonly removed: () => Set<string> = () => new Set(),
     private readonly builtAt: string = new Date().toISOString(),
     private readonly details: DetailResult | null = null,
+    /** PR 10b: person_hubspot. */
+    hubspot: PersonHubspotItem[] | null = null,
   ) {
     this.people = new Map(res.people.map((p) => [p.personId, p]));
     this.households = new Map(res.households.map((h) => [h.householdId, h]));
@@ -305,6 +356,7 @@ export class MemoryCrmStore implements CrmStore {
     this.moneyOf = groupBy(details?.moneyLines ?? [], (x) => x.personId);
     this.factsOf = new Map((details?.householdFacts ?? []).map((f) => [f.householdId, f]));
     this.aidOf = groupBy([...(aid?.households ?? [])].sort((a, b) => b.season - a.season), (h) => h.householdId);
+    this.hubspotOf = groupBy(hubspot ?? [], (x) => x.personId);
   }
 
   /** Rows held, by kind (the self-check and the load log; counts only). */
@@ -375,6 +427,7 @@ export class MemoryCrmStore implements CrmStore {
       households: this.refs(id).map((r) => ({ ...r, memberCount: this.households.get(r.householdId)?.memberCount ?? 0 })),
       activity: (this.personActivity.get(id) ?? []).map(({ season, businessLine, campSessions, bookings, guests }) => ({ season, businessLine, campSessions, bookings, guests })),
       detail: { campminderStarts: {}, ...this.detailFor(new Set([id])) },
+      hubspot: toHubspotItems((this.hubspotOf.get(id) ?? []).map((x) => ({ kind: x.itemKind, name: x.itemName, date: x.itemDate }))),
     };
   }
 
@@ -499,6 +552,10 @@ export interface AdminStore {
   // Settings → HubSpot (PR 10): the latest saved settings (defaults before any), read by the ingest too.
   getHubspotSettings(): Promise<CrmHubspotSettings>;
   setHubspotSettings(settings: CrmHubspotSettings, by: string): Promise<void>;
+
+  // PR 10b: HubSpot in the customer database on or off (customers_admin.hubspot_join, latest row; read by the build).
+  getHubspotSwitch(): Promise<CrmHubspotSwitch>;
+  setHubspotSwitch(on: boolean, by: string): Promise<void>;
 }
 
 /** Person and household ids as the build makes them (p_ / h_ and a hex hash). */
@@ -548,6 +605,11 @@ export class MemoryPreviewStore implements PreviewStore {
   hubspotCatalogRows: HubspotCatalogRow[] = [];
   async hubspotCatalog() {
     return hubspotCatalogFrom(this.hubspotCatalogRows);
+  }
+  /** PR 10b: the preview the build wrote (null before one). */
+  hubspotPreviewData: HubspotPreview | null = null;
+  async hubspotPreview(view: HubspotPreviewView, page: number) {
+    return hubspotPreviewPage(this.hubspotPreviewData, this.builtAt, view, page);
   }
   constructor(
     private readonly res: BuildResult,
@@ -774,5 +836,12 @@ export class MemoryAdminStore implements AdminStore {
   }
   async setHubspotSettings(settings: CrmHubspotSettings) {
     this.hubspotSettings = structuredClone(settings);
+  }
+  hubspotSwitch: CrmHubspotSwitch = { on: false, setBy: null, setAt: null };
+  async getHubspotSwitch() {
+    return { ...this.hubspotSwitch };
+  }
+  async setHubspotSwitch(on: boolean, by: string) {
+    this.hubspotSwitch = { on, setBy: by, setAt: this.now().replace(/\.\d+Z$/, "Z") };
   }
 }

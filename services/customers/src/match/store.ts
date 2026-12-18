@@ -4,7 +4,9 @@ import { keyedHash } from "../keyedHash.js";
 import type { ContactRecord } from "../types.js";
 import type { ActivityKey, ActivityResult, BookingActivityRow, CampActivityRow } from "./activity.js";
 import { aidMatches, type AidCreditRow, type AidResult } from "./aid.js";
-import type { BuildResult, MatchSettings, PreviousIds } from "./build.js";
+import type { BuildResult, FamilyLink, MatchSettings, PreviousIds } from "./build.js";
+import { familyLinksFrom, type HubspotPersonInput, type HubspotPreview, type PersonHubspotItem } from "./hubspot.js";
+import type { HubspotCompany, HubspotLink, HubspotProgram } from "../sources/hubspot.js";
 import type { DetailMarts, DetailResult, MartMoneyLine, MartSession } from "./details.js";
 import { DEFAULT_SETTINGS } from "./build.js";
 
@@ -77,6 +79,20 @@ export interface BuildStore {
   martDetailCountsFor(keys: ActivityKey[]): Promise<DetailCounts>;
   /** PR 10: copies HubSpot's lists (raw_contacts.hubspot_catalog) to customers for the API; null before HubSpot was read. */
   copyHubspotCatalog(): Promise<{ source: number; copied: number } | null>;
+  /** PR 10b: HubSpot's Parent/Guardian ↔ Child links (raw_contacts.hubspot_links), as `hubspot:id` pairs. */
+  readFamilyLinks(): Promise<FamilyLink[]>;
+  /** PR 10b: whether an admin turned HubSpot on (customers_admin.hubspot_join, latest row); off until then. */
+  readHubspotOn(): Promise<boolean>;
+  /** Replaces hubspot_preview and hubspot_preview_items. */
+  writeHubspotPreview(preview: HubspotPreview, builtAt: string): Promise<void>;
+  /** Rows of this store's hubspot_preview and hubspot_preview_items (self-check). */
+  readHubspotPreviewCounts(): Promise<{ stats: number; items: number }>;
+  /** The HubSpot contacts' kinds, dates and job titles, their company and program links, and those names. */
+  readHubspotPersonInput(): Promise<HubspotPersonInput>;
+  /** Replaces person_hubspot. */
+  writeHubspotPeople(items: PersonHubspotItem[], builtAt: string): Promise<void>;
+  /** Rows of this store's person_hubspot (self-check). */
+  readHubspotPeopleCount(): Promise<number>;
 }
 
 const addDaysIso = (iso: string, days: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
@@ -165,6 +181,13 @@ export class MemoryBuildStore implements BuildStore {
   /** raw_contacts.hubspot_catalog rows (any shape), and their copy. */
   hubspotCatalog: unknown[] | null = null;
   hubspotCatalogCopy: unknown[] | null = null;
+  /** raw_contacts.hubspot_links, hubspot_companies and hubspot_programs; the switch; what the build wrote of HubSpot. */
+  hubspotLinks: HubspotLink[] = [];
+  hubspotCompanies: HubspotCompany[] = [];
+  hubspotPrograms: HubspotProgram[] = [];
+  hubspotOn = false;
+  hubspotPreview: HubspotPreview | null = null;
+  hubspotPeople: PersonHubspotItem[] | null = null;
   settings: MatchSettings = DEFAULT_SETTINGS;
   written: BuildResult | null = null;
   writes = 0;
@@ -177,12 +200,10 @@ export class MemoryBuildStore implements BuildStore {
   aid: AidResult | null = null;
   readonly state = new Map<string, string>();
   async fingerprint() {
-    return this.removals.join(",") + "|" + JSON.stringify(this.records).length + ":" + this.records.map((r) => `${r.source}:${r.sourceId}`).join(",").length + ":" + JSON.stringify(this.records);
+    return String(this.hubspotOn) + JSON.stringify(this.hubspotLinks) + this.removals.join(",") + "|" + JSON.stringify(this.records).length + ":" + this.records.map((r) => `${r.source}:${r.sourceId}`).join(",").length + ":" + JSON.stringify(this.records);
   }
   async readRecords(limit?: number) {
-    // As the BigQuery store: HubSpot stays out of matching until PR 10b.
-    const records = this.records.filter((r) => r.source !== "hubspot");
-    return limit ? records.slice(0, limit) : records;
+    return limit ? this.records.slice(0, limit) : this.records;
   }
   async readPrevious() {
     return new Map<string, PreviousIds>((this.written?.sourceRecords ?? []).map((r) => [`${r.source}:${r.sourceId}`, { personId: r.personId, householdIds: r.householdIds }]));
@@ -261,6 +282,28 @@ export class MemoryBuildStore implements BuildStore {
     if (!this.hubspotCatalog) return null;
     this.hubspotCatalogCopy = [...this.hubspotCatalog];
     return { source: this.hubspotCatalog.length, copied: this.hubspotCatalogCopy.length };
+  }
+  async readFamilyLinks() {
+    return familyLinksFrom(this.hubspotLinks);
+  }
+  async readHubspotOn() {
+    return this.hubspotOn;
+  }
+  async writeHubspotPreview(preview: HubspotPreview) {
+    this.hubspotPreview = preview;
+  }
+  async readHubspotPreviewCounts() {
+    return { stats: this.hubspotPreview?.stats.length ?? 0, items: this.hubspotPreview?.items.length ?? 0 };
+  }
+  async readHubspotPersonInput(): Promise<HubspotPersonInput> {
+    const facts = this.records.filter((r) => r.source === "hubspot").map((r) => ({ contactId: r.sourceId, kind: r.kind, addedAt: r.addedAt ?? null, jobTitle: r.jobTitle ?? null }));
+    return { facts, links: this.hubspotLinks, companies: this.hubspotCompanies, programs: this.hubspotPrograms };
+  }
+  async writeHubspotPeople(items: PersonHubspotItem[]) {
+    this.hubspotPeople = items;
+  }
+  async readHubspotPeopleCount() {
+    return this.hubspotPeople?.length ?? 0;
   }
   async readDetailMarts(): Promise<DetailMarts> {
     return this.marts.details ?? { sessions: [], bookings: [], money: [], schools: [] };
