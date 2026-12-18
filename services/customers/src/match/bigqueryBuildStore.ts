@@ -310,9 +310,14 @@ export class BigQueryBuildStore implements BuildStore {
     return rows.map((r) => String(r.h));
   }
 
-  /** The credit lines aid is chosen from: not reversed, not a reversal. Cents, positive for a credit. */
+  /**
+   * The credit lines aid is chosen from: not reversed, not a reversal. Cents,
+   * positive for a credit. An empty category or item counts as none, as the
+   * build's reader treats it. A rule matches with equality joins (BigQuery
+   * refuses EXISTS with OR as a join condition: found by the PR 8 deploy).
+   */
   private creditsSql() {
-    return `SELECT person_hash, season, category, NULLIF(item_group, '') AS item, CAST(ROUND(-amount * 100) AS INT64) AS cents
+    return `SELECT person_hash, season, NULLIF(category, '') AS category, NULLIF(item_group, '') AS item, CAST(ROUND(-amount * 100) AS INT64) AS cents
       FROM \`marts.fct_campminder_transactions\`
       WHERE type = 'credit' AND NOT is_reversed AND NOT is_reversal AND season IS NOT NULL`;
   }
@@ -369,7 +374,9 @@ export class BigQueryBuildStore implements BuildStore {
        k AS (SELECT camper_hash, MAX(households) AS households FROM ${k} GROUP BY camper_hash),
        r AS (SELECT DISTINCT kind, value FROM ${r}),
        m AS (SELECT c.cents, k.households FROM c JOIN k ON k.camper_hash = c.person_hash
-             WHERE EXISTS (SELECT 1 FROM r WHERE (r.kind = 'category' AND r.value = c.category) OR (r.kind = 'item' AND r.value = c.item)))` : ""}
+             LEFT JOIN (SELECT value FROM r WHERE kind = 'category') rc ON rc.value = c.category
+             LEFT JOIN (SELECT value FROM r WHERE kind = 'item') ri ON ri.value = c.item
+             WHERE rc.value IS NOT NULL OR ri.value IS NOT NULL)` : ""}
        SELECT
          (SELECT COUNTIF(category IS NOT NULL) FROM c) AS category_lines,
          (SELECT IFNULL(SUM(IF(category IS NOT NULL, cents, 0)), 0) FROM c) AS category_cents,

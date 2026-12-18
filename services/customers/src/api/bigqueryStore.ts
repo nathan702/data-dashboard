@@ -799,10 +799,14 @@ export class BigQueryAdminStore implements AdminStore {
 
   async listRemovals(): Promise<CrmRemovalRow[]> {
     const rows = await this.q(
-      `SELECT removal_id, ${TS("MIN(removed_at)")} AS removed_at, ANY_VALUE(removed_by) AS removed_by, MAX(reason) AS reason,
-         ARRAY_CONCAT_AGG(sources) AS sources, COUNTIF(kind != 'person') AS identifiers
-       FROM ${this.t("removals")} WHERE removal_id IS NOT NULL
-       GROUP BY removal_id ORDER BY MIN(removed_at) DESC LIMIT 500`,
+      // Ordered by a differently named column: "ORDER BY MIN(removed_at)" would read the
+      // output column removed_at (already an aggregate) and BigQuery refuses it.
+      `SELECT removal_id, ${TS("first_at")} AS removed_at, removed_by, reason, sources, identifiers FROM (
+         SELECT removal_id, MIN(removed_at) AS first_at, ANY_VALUE(removed_by) AS removed_by, MAX(reason) AS reason,
+           ARRAY_CONCAT_AGG(sources) AS sources, COUNTIF(kind != 'person') AS identifiers
+         FROM ${this.t("removals")} WHERE removal_id IS NOT NULL
+         GROUP BY removal_id
+       ) ORDER BY first_at DESC LIMIT 500`,
     );
     return rows.map((r) => ({ removalId: String(r.removal_id), removedAt: str(r.removed_at), removedBy: str(r.removed_by), reason: str(r.reason), sources: arr(r.sources), identifiers: num(r.identifiers) }));
   }

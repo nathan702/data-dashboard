@@ -657,6 +657,15 @@ PR (below). Decisions made while building:
   aid queries, and round trips (add, edit, delete note; remove and undo; save
   aid rules) in `_selfcheck_` scratch tables.
 
+- *Fix after the first deploy* (shipped with PR 7b): two queries BigQuery
+  refuses, which the in-memory tests can't catch. The build self-check's
+  direct aid count matched rules with `EXISTS (… OR …)` (BigQuery refuses it
+  as a join; now two equality joins), and the removals list ordered by
+  `MIN(removed_at)`, which BigQuery reads as the output column (now ordered
+  by a differently named one). The build self-check failed, so no build ran
+  and the API's check also failed for want of the aid tables. An empty
+  credit category now counts as none in SQL too, as the reader treats it.
+
 **PR 8b · Tags.** Admin-managed tag list (section 3.3) on people and
 households; its own plan first.
 
