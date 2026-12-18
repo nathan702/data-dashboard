@@ -418,3 +418,29 @@ textarea {
 a.button { text-decoration: none; color: inherit; display: inline-flex; align-items: center; }
 /* The email is on the Sign out button's tooltip; on narrower screens the top bar needs the room. */
 @media (max-width: 1440px) { .topbar .user-email { display: none; } }
+
+/* CRM person and household pages (PR 7b): key facts, a timeline per season, week grid. */
+.key-facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px 16px; margin: 0 0 16px; }
+.key-fact { min-width: 0; }
+.key-fact dt { font-size: 12px; color: var(--text-muted); }
+.key-fact dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.crm-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: start; }
+@media (max-width: 800px) { .crm-header { grid-template-columns: minmax(0, 1fr); } }
+.member-chips { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 0 0 16px; }
+.season-timeline { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 16px; }
+.season-col { flex: 0 0 150px; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; background: var(--surface-raised); }
+.season-year { font-weight: 600; margin-bottom: 4px; }
+.season-lines { margin-top: 4px; font-size: 12px; color: var(--text-muted); }
+.camp-season { margin-bottom: 18px; }
+.camp-season-title { font-size: 14px; font-weight: 600; margin: 10px 0 6px; }
+.week-grid-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 8px; }
+.week-grid { border-collapse: separate; border-spacing: 0; font-size: 12px; }
+.week-grid th, .week-grid td { padding: 4px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; text-align: left; }
+.week-grid thead th { color: var(--text-muted); font-weight: 500; }
+.week-grid .week-name { position: sticky; left: 0; background: var(--surface-raised); z-index: 1; min-width: 120px; border-right: 1px solid var(--border); }
+.week-cell { display: block; padding: 2px 6px; border-radius: 4px; color: #fff; margin: 1px 0; }
+.week-cell-off { background: var(--wash); color: var(--text-muted); border: 1px dashed var(--border); }
+.week-status { font-style: italic; }
+.row-off td { color: var(--text-muted); }
+.household-map-card { width: 320px; max-width: 100%; }
+.household-map { height: 200px; border-radius: 8px; overflow: hidden; background: var(--wash); position: relative; z-index: 0; }

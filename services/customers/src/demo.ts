@@ -55,11 +55,35 @@ export const DEMO_CAMP_SESSIONS: Array<{ personId: string; season: number; busin
   // A camper with no contact record.
   ...[1, 2, 3, 4].map(() => ({ personId: "9999", season: 2026, businessLine: "camp", statusCode: "EN" })),
 ];
-export const DEMO_BOOKINGS: Array<{ bookingUuid: string; serviceYear: number; businessLine: string; guests: number; status: string }> = [
-  { bookingUuid: "fh-9001", serviceYear: 2025, businessLine: "haunted_forest", guests: 4, status: "booked" },
-  { bookingUuid: "fh-9101", serviceYear: 2026, businessLine: "river_school", guests: 2, status: "booked" },
-  { bookingUuid: "fh-9201", serviceYear: 2024, businessLine: "events", guests: 0, status: "cancelled" },
-  { bookingUuid: "fh-0000", serviceYear: 2026, businessLine: "events", guests: 6, status: "booked" },
+export const DEMO_BOOKINGS: Array<{ bookingUuid: string; serviceYear: number; businessLine: string; guests: number; status: string; item: string; breakdown: string | null; revenue: number | null }> = [
+  { bookingUuid: "fh-9001", serviceYear: 2025, businessLine: "haunted_forest", guests: 4, status: "booked", item: "Haunted Forest Friday", breakdown: "2 Adult, 2 Child", revenue: 120 },
+  { bookingUuid: "fh-9101", serviceYear: 2026, businessLine: "river_school", guests: 2, status: "booked", item: "Kayak Tour", breakdown: "2 Adult", revenue: 98.5 },
+  { bookingUuid: "fh-9201", serviceYear: 2024, businessLine: "events", guests: 0, status: "cancelled", item: "Fall Festival", breakdown: "1 Adult, 3 Child", revenue: 0 },
+  { bookingUuid: "fh-0000", serviceYear: 2026, businessLine: "events", guests: 6, status: "booked", item: "Fall Festival", breakdown: "6 Adult", revenue: 150 },
+];
+
+/**
+ * What Campminder says about each demo camper and home, per season (PR 7b):
+ * added to every session of that camper and season.
+ */
+export const DEMO_CAMPER_FACTS: Record<string, { gender: string; school: Record<number, string>; schoolGrade: Record<number, string>; homeLat: number; homeLon: number; occupations: string[]; heardAbout: string | null }> = {
+  "1003": { gender: "F", school: { 2025: "Poolesville Elementary", 2026: "Poolesville Elem" }, schoolGrade: { 2025: "3", 2026: "4" }, homeLat: 39.14713, homeLon: -77.41022, occupations: ["Education", "Legal"], heardAbout: "Web Search" },
+  "1103": { gender: "F", school: { 2026: "Ritchie Park ES" }, schoolGrade: { 2026: "5" }, homeLat: 39.08377, homeLon: -77.15291, occupations: ["Healthcare"], heardAbout: "Current Camper Family" },
+  "9999": { gender: "M", school: { 2026: "Somewhere Middle" }, schoolGrade: { 2026: "7" }, homeLat: 39.0, homeLon: -77.0, occupations: [], heardAbout: null },
+};
+
+/**
+ * Made-up charges of Campminder's Financial report (debits), as
+ * marts.fct_campminder_transactions would give them; with DEMO_CREDITS, the
+ * Money tab's lines. Payments are never shown.
+ */
+export const DEMO_CHARGES: Array<{ personId: string; season: number; category: string; item: string; sessionName: string | null; amount: number }> = [
+  ...[1, 2, 3].map((w) => ({ personId: "1003", season: 2025, category: "Summer Camp", item: `Week ${w} Tuition`, sessionName: `Farm Week ${w}`, amount: 450 })),
+  ...[1, 2].map((w) => ({ personId: "1003", season: 2026, category: "Summer Camp", item: `Week ${w} Tuition`, sessionName: `Farm Week ${w}`, amount: 475 })),
+  { personId: "1003", season: 2026, category: "School Year", item: "Saturday Explorers", sessionName: "Saturday Explorers", amount: 600 },
+  ...[1, 2].map((w) => ({ personId: "1103", season: 2026, category: "Summer Camp", item: `Week ${w} Tuition`, sessionName: `Farm Week ${w}`, amount: 475 })),
+  { personId: "1103", season: 2026, category: "Summer Camp", item: "Gear Bag", sessionName: null, amount: 35 },
+  { personId: "9999", season: 2026, category: "Summer Camp", item: "Week 1 Tuition", sessionName: "Farm Week 1", amount: 475 },
 ];
 
 /**

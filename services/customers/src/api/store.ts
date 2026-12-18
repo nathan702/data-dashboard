@@ -7,6 +7,14 @@ import {
   type CrmNote,
   type CrmRemovalRow,
   type CrmActivityRow,
+  type CrmBooking,
+  type CrmCampSession,
+  type CrmCamperSeason,
+  type CrmDetail,
+  type CrmHouseholdFacts,
+  type CrmMoneyLine,
+  type CrmMoneyResponse,
+  parseGuestTypes,
   type CrmHouseholdDetail,
   type CrmMember,
   type CrmPersonDetail,
@@ -26,6 +34,7 @@ import {
 } from "@dash/shared";
 import type { ActivityResult } from "../match/activity.js";
 import type { AidResult } from "../match/aid.js";
+import type { CamperSessionOut, DetailResult, MoneyLineOut, PersonBookingOut } from "../match/details.js";
 import type { BuildResult, HouseholdOut, MatchLink, PersonOut, SourceRecordOut } from "../match/build.js";
 import { keysMatch, type ParsedSearch } from "../match/search.js";
 
@@ -80,6 +89,75 @@ export interface CrmStore {
   householdAid(id: string): Promise<CrmAidRow[]>;
   /** The credit categories and line items the build counted, for Settings → Financial aid. */
   aidCandidates(): Promise<{ builtAt: string | null; candidates: AidCandidate[] }>;
+  /**
+   * Money (PR 7b, admins only): Campminder charges and credits and FareHarbor
+   * booking totals by season, for a person or a household's visible members.
+   * null when the person or household isn't in the latest build.
+   */
+  money(kind: NoteTargetKind, id: string): Promise<CrmMoneyResponse | null>;
+  /** School spellings and their enrolled campers (customers.school_spellings), for Settings → Schools' cleanup. */
+  schoolSpellings(): Promise<Array<{ entered: string; campers: number }>>;
+}
+
+/**
+ * The person and household pages' detail (PR 7b) as the stores return it:
+ * schools as entered (app.ts names them through Settings → Schools) and
+ * booking amounts included (app.ts removes them for everyone but admins).
+ */
+export type StoreDetail = Omit<CrmDetail, "campminderStarts">;
+
+export const toSession = (x: Pick<CamperSessionOut, "personId" | "season" | "sessionName" | "program" | "businessLine" | "statusCode" | "status" | "weekStart" | "weekEnd" | "start" | "end">): CrmCampSession => ({
+  personId: x.personId, season: x.season, sessionName: x.sessionName, program: x.program, businessLine: x.businessLine, statusCode: x.statusCode, status: x.status,
+  enrolled: x.statusCode === "EN", weekStart: x.weekStart, weekEnd: x.weekEnd, start: x.start, end: x.end,
+});
+
+/** One row per camper and season: what its sessions say (enrolled ones first). */
+export function camperSeasons(rows: Array<Pick<CamperSessionOut, "personId" | "season" | "statusCode" | "school" | "schoolGrade" | "campGrade" | "gender" | "yearsAsCamper">>): CrmCamperSeason[] {
+  const out = new Map<string, CrmCamperSeason>();
+  const sorted = [...rows].sort((a, b) => Number(b.statusCode === "EN") - Number(a.statusCode === "EN"));
+  for (const r of sorted) {
+    const k = `${r.personId}|${r.season}`;
+    const c = out.get(k) ?? { personId: r.personId, season: r.season, school: null, schoolGrade: null, campGrade: null, gender: null, yearsAsCamper: null };
+    c.school ??= r.school;
+    c.schoolGrade ??= r.schoolGrade;
+    c.campGrade ??= r.campGrade;
+    c.gender ??= r.gender;
+    c.yearsAsCamper = Math.max(c.yearsAsCamper ?? 0, r.yearsAsCamper ?? 0) || null;
+    out.set(k, c);
+  }
+  return [...out.values()].sort((a, b) => (a.personId < b.personId ? -1 : a.personId > b.personId ? 1 : b.season - a.season));
+}
+
+export const toBooking = (b: Pick<PersonBookingOut, "personId" | "bookingUuid" | "season" | "businessLine" | "company" | "item" | "status" | "serviceDate" | "bookedDate" | "guests" | "customerBreakdown" | "revenueCents">): CrmBooking => ({
+  personId: b.personId, bookingUuid: b.bookingUuid, season: b.season, businessLine: b.businessLine, company: b.company, item: b.item, status: b.status, serviceDate: b.serviceDate, bookedDate: b.bookedDate,
+  guests: b.guests, guestTypes: parseGuestTypes(b.customerBreakdown), cancelled: b.status === "cancelled", amount: b.revenueCents === null ? null : b.revenueCents / 100,
+});
+
+export const sessionOrder = (a: CrmCampSession, b: CrmCampSession) => b.season - a.season || (a.start ?? "").localeCompare(b.start ?? "") || a.sessionName.localeCompare(b.sessionName);
+export const bookingOrder = (a: CrmBooking, b: CrmBooking) => (b.serviceDate ?? "").localeCompare(a.serviceDate ?? "") || a.bookingUuid.localeCompare(b.bookingUuid);
+
+/** Money by season from charges and credits and booking totals (cents in, dollars out). */
+export function moneyBySeason(
+  lines: Array<Pick<MoneyLineOut, "personId" | "season" | "type" | "category" | "item" | "sessionName" | "postDate" | "cents">>,
+  bookings: Array<{ season: number; revenueCents: number | null }>,
+): CrmMoneyResponse {
+  const seasons = new Map<number, { lines: CrmMoneyLine[]; charges: number; credits: number; bookings: number }>();
+  const at = (season: number) => seasons.get(season) ?? (seasons.set(season, { lines: [], charges: 0, credits: 0, bookings: 0 }), seasons.get(season)!);
+  for (const l of lines) {
+    const s = at(l.season);
+    s.lines.push({ personId: l.personId, season: l.season, type: l.type, category: l.category, item: l.item, sessionName: l.sessionName, postDate: l.postDate, amount: l.cents / 100 });
+    if (l.type === "debit") s.charges += l.cents;
+    else s.credits -= l.cents;
+  }
+  for (const b of bookings) if (b.revenueCents !== null) at(b.season).bookings += b.revenueCents;
+  return {
+    seasons: [...seasons]
+      .map(([season, t]) => ({
+        season, charges: t.charges / 100, credits: t.credits / 100, net: (t.charges - t.credits) / 100, bookings: t.bookings / 100,
+        lines: t.lines.sort((a, b) => (a.postDate ?? "").localeCompare(b.postDate ?? "") || (a.item ?? "").localeCompare(b.item ?? "")),
+      }))
+      .sort((a, b) => b.season - a.season),
+  };
 }
 
 export interface RemovalInfo {
@@ -129,7 +207,20 @@ export class MemoryCrmStore implements CrmStore {
     /** Removed people's ids (the admin store's removals), hidden at once. */
     private readonly removed: () => Set<string> = () => new Set(),
     private readonly builtAt: string = new Date().toISOString(),
+    private readonly details: DetailResult | null = null,
   ) {}
+  /** Full detail (PR 7b) for these people. */
+  private detailFor(ids: Set<string>): StoreDetail {
+    const d = this.details;
+    return {
+      sessions: (d?.camperSessions ?? []).filter((x) => ids.has(x.personId)).map(toSession).sort(sessionOrder),
+      camperSeasons: camperSeasons((d?.camperSessions ?? []).filter((x) => ids.has(x.personId))),
+      bookings: (d?.personBookings ?? []).filter((b) => ids.has(b.personId)).map(toBooking).sort(bookingOrder),
+    };
+  }
+  private householdIds(id: string) {
+    return new Set(this.res.members.filter((m) => m.householdId === id && this.visible(m.personId)).map((m) => m.personId));
+  }
   private visible(id: string) {
     return !this.removed().has(id);
   }
@@ -166,6 +257,7 @@ export class MemoryCrmStore implements CrmStore {
       },
       households: this.refs(p).map((r) => ({ ...r, memberCount: this.res.households.find((h) => h.householdId === r.householdId)?.memberCount ?? 0 })),
       activity: (this.activity?.people ?? []).filter((a) => a.personId === id).map(({ season, businessLine, campSessions, bookings, guests }) => ({ season, businessLine, campSessions, bookings, guests })),
+      detail: { campminderStarts: {}, ...this.detailFor(new Set([id])) },
     };
   }
 
@@ -188,7 +280,32 @@ export class MemoryCrmStore implements CrmStore {
       },
       members,
       activity: rows.map(({ season, businessLine, campSessions, campers, bookings, guests }): CrmActivityRow => ({ season, businessLine, campSessions, campers, bookings, guests })),
+      detail: { campminderStarts: {}, ...this.detailFor(this.householdIds(id)) },
+      facts: this.facts(id),
     };
+  }
+
+  private facts(id: string): CrmHouseholdFacts | null {
+    const f = this.details?.householdFacts.find((x) => x.householdId === id);
+    if (!f) return null;
+    return { distanceMiles: f.distanceMiles, location: f.lat !== null && f.lon !== null ? { lat: f.lat, lon: f.lon } : null, parentOccupations: f.parentOccupations, heardAbout: f.heardAbout };
+  }
+
+  async money(kind: NoteTargetKind, id: string): Promise<CrmMoneyResponse | null> {
+    let ids: Set<string>;
+    if (kind === "person") {
+      if (!this.res.people.some((p) => p.personId === id) || !this.visible(id)) return null;
+      ids = new Set([id]);
+    } else {
+      if (!this.res.households.some((h) => h.householdId === id)) return null;
+      ids = this.householdIds(id);
+    }
+    const d = this.details;
+    return moneyBySeason((d?.moneyLines ?? []).filter((m) => ids.has(m.personId)), (d?.personBookings ?? []).filter((b) => ids.has(b.personId)));
+  }
+
+  async schoolSpellings() {
+    return this.details?.schools ?? [];
   }
 
   async noteRecords(kind: NoteTargetKind, id: string): Promise<string[] | null> {

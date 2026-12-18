@@ -18,5 +18,7 @@ COPY --from=build /app/packages/shared/package.json packages/shared/
 COPY --from=build /app/packages/shared/dist packages/shared/dist
 COPY --from=build /app/services/customers/package.json services/customers/
 COPY --from=build /app/services/customers/dist services/customers/dist
+# The official school directory the dashboard ships: the CRM names schools as Settings → Schools does (PR 7b).
+COPY services/api/data/official-schools.json services/customers/data/official-schools.json
 USER node
 CMD ["node", "services/customers/dist/job.js"]

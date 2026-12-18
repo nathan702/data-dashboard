@@ -303,7 +303,10 @@ build. Then, on every run, it joins in activity from the marts (camp
 sessions by camper hash, FareHarbor bookings by booking id; PR 7) and
 replaces `person_activity` and `household_activity`. It also writes the financial-aid
 candidates and `household_aid` from the Campminder credits ticked on
-Settings → Financial aid (PR 8), and leaves out removed people. It reads the
+Settings → Financial aid (PR 8), and leaves out removed people. And (PR 7b) it copies the full detail for the
+people of the latest build: camp sessions of any status, FareHarbor
+bookings, Campminder charges and credits, household facts (location rounded
+to about 100 m, distance to Poolesville) and the school spellings. It reads the
 `pseudonymization-key` secret for the camper hashes. Logs counts only
 (`build finished`: records, people, households, people in more than one
 source, links, blocked links, id changes; `activity refreshed`: rows, camper
@@ -363,10 +366,18 @@ to the access log (ids and counts only).
   Access → Removals; they come back after the next ingest (:50) and build
   (:25).
 
+**Person and household detail** (PR 7b; details in `CUSTOMER_DATABASE.md`,
+section 11). Every CRM viewer sees camp sessions (a week grid per season),
+school (named as on Settings → Schools), grades, gender, years as a camper,
+parents' occupation categories, how the family heard about us, bookings with
+guest types, and the household's distance to Poolesville on a small map.
+Money (charges, credits, booking totals; never payments or balances) is on
+the Money tab for admins only, and opening it is logged.
+
 Check from Cloud Shell (prints counts only):
 
 ```bash
-bq query --use_legacy_sql=false --format=json 'SELECT (SELECT COUNT(*) FROM customers_admin.notes) AS notes, (SELECT COUNT(*) FROM customers_admin.aid_rules) AS aid_rules, (SELECT COUNT(*) FROM customers.household_aid WHERE aid) AS household_seasons_with_aid, (SELECT COUNT(DISTINCT removal_id) FROM customers_admin.removals) AS removals' | jq -r '.[0] | to_entries[] | "\(.key): \(.value | tostring)"'
+bq query --use_legacy_sql=false --format=json 'SELECT (SELECT COUNT(*) FROM customers_admin.notes) AS notes, (SELECT COUNT(*) FROM customers_admin.aid_rules) AS aid_rules, (SELECT COUNT(*) FROM customers.household_aid WHERE aid) AS household_seasons_with_aid, (SELECT COUNT(DISTINCT removal_id) FROM customers_admin.removals) AS removals, (SELECT COUNT(*) FROM customers.camper_sessions) AS camper_sessions, (SELECT COUNT(*) FROM customers.person_bookings) AS person_bookings, (SELECT COUNT(*) FROM customers.money_lines) AS money_lines, (SELECT COUNT(*) FROM customers.household_facts) AS household_facts' | jq -r '.[0] | to_entries[] | "\(.key): \(.value | tostring)"'
 ```
 
 **First admin (once):** in Cloud Shell, signed in as yourself, run this. It

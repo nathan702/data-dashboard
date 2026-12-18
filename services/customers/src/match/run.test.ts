@@ -54,7 +54,7 @@ describe("build self-check", () => {
     const lines: string[] = [];
     expect(await buildSelfCheck(real, scratch, makeLogger((l) => lines.push(l)), KEY)).toBe(true);
     expect(scratch.dropped).toBe(true);
-    expect(lines.filter((l) => /"step"/.test(l))).toHaveLength(13);
+    expect(lines.filter((l) => /"step"/.test(l))).toHaveLength(14);
   });
 
   it("checks activity on scratch tables against the marts' own totals for the real build's records", async () => {
@@ -103,6 +103,22 @@ describe("build self-check", () => {
     const scratch3 = Object.assign(new MemoryBuildStore(), { marts: real.marts, async dropScratch() {} });
     scratch3.martAidTotalsFor = async () => ({ categoryLines: 4, categoryCents: 95050, itemLines: 4, itemCents: 95050, householdLines: 1, householdCents: 30049 });
     expect(await buildSelfCheck(real, scratch3, makeLogger(() => {}), KEY)).toBe(false);
+  });
+
+  it("checks the copied detail tables against the marts' own counts (PR 7b)", async () => {
+    const real = new MemoryBuildStore();
+    real.records = DEMO_CONTACTS;
+    real.marts = demoMarts(KEY);
+    await runBuild(real, makeLogger(() => {}), KEY);
+    expect(real.details!.camperSessions.length).toBeGreaterThan(0);
+    const scratch = Object.assign(new MemoryBuildStore(), { marts: real.marts, async dropScratch() {} });
+    const lines: string[] = [];
+    expect(await buildSelfCheck(real, scratch, makeLogger((l) => lines.push(l)), KEY)).toBe(true);
+    expect(lines.join("\n")).toMatch(/"step":"details_write_and_counts","ok":true/);
+    expect(lines.join("\n")).toMatch(/"moneyMatch":true/);
+    const scratch2 = Object.assign(new MemoryBuildStore(), { marts: real.marts, async dropScratch() {} });
+    scratch2.martDetailCountsFor = async () => ({ sessions: 1, bookings: 0, moneyLines: 0, moneyCents: 0 });
+    expect(await buildSelfCheck(real, scratch2, makeLogger(() => {}), KEY)).toBe(false);
   });
 
   it("fails when a query fails, and still drops the scratch tables", async () => {

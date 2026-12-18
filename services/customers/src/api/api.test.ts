@@ -6,6 +6,7 @@ import { makeLogger } from "../log.js";
 import { buildActivity } from "../match/activity.js";
 import { buildAid } from "../match/aid.js";
 import { buildMatches } from "../match/build.js";
+import { buildDetails } from "../match/details.js";
 import { demoMarts } from "../match/store.js";
 import { accessLevel, cleanAccessList, decideSignIn, MemoryAccessList, type VerifiedToken } from "./access.js";
 import { createCustomersApi } from "./app.js";
@@ -24,7 +25,7 @@ function demoWarehouse() {
   const previous = new Map(res.sourceRecords.map((r) => [`${r.source}:${r.sourceId}`, { personId: r.personId, householdIds: r.householdIds }]));
   const marts = demoMarts(KEY);
   const aid = buildAid(previous, marts.aidCredits, [{ kind: "category", value: "Financial Aid" }], KEY);
-  return { res, previous, crm: new MemoryCrmStore(res, buildActivity(previous, marts.camp, marts.bookings, KEY), aid) };
+  return { res, previous, crm: new MemoryCrmStore(res, buildActivity(previous, marts.camp, marts.bookings, KEY), aid, undefined, undefined, buildDetails(previous, marts.details, KEY)) };
 }
 
 function setup(list = { viewers: ["viewer@calleva.org"], sensitive: ["sensitive@calleva.org"], admins: [ADMIN] }) {

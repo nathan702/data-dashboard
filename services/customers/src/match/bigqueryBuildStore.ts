@@ -9,11 +9,13 @@ import type { ContactRecord, ContactSource } from "../types.js";
 import type { ActivityKey, ActivityResult, BookingActivityRow, CampActivityRow } from "./activity.js";
 import type { AidCreditRow, AidResult } from "./aid.js";
 import { DEFAULT_SETTINGS, type BuildResult, type MatchSettings, type PreviousIds } from "./build.js";
-import type { ActivityTotals, AidTotals, BuildStore } from "./store.js";
+import type { DetailMarts, DetailResult } from "./details.js";
+import type { ActivityTotals, AidTotals, BuildStore, DetailCounts } from "./store.js";
+import { cleanSchool } from "@dash/shared";
 
 const SOURCES: ContactSource[] = ["campminder", "fareharbor", "hubspot", "shopify", "square"];
 /** Bump when the matching rules change, so the next run rebuilds even if no source did. */
-export const BUILD_VERSION = "4";
+export const BUILD_VERSION = "5";
 
 const S = (name: string, type = "STRING", mode?: "REQUIRED" | "REPEATED"): TableField => ({ name, type, ...(mode ? { mode } : {}) });
 const ADDRESS = [S("address_line1"), S("address_line2"), S("city"), S("state"), S("zip")];
@@ -39,6 +41,24 @@ export const SCHEMAS: Record<string, TableField[]> = {
   // household_aid uses the rules an admin ticked. Amounts in cents.
   aid_candidates: [S("kind", "STRING", "REQUIRED"), S("value", "STRING", "REQUIRED"), S("lines", "INT64"), S("total_cents", "INT64"), S("built_at", "TIMESTAMP")],
   household_aid: [S("household_id", "STRING", "REQUIRED"), S("season", "INT64"), S("aid", "BOOL"), S("amount_cents", "INT64"), S("lines", "INT64"), S("built_at", "TIMESTAMP")],
+  // PR 7b: full detail, copied from the marts for the people of the latest build only.
+  camper_sessions: [
+    S("person_id", "STRING", "REQUIRED"), S("season", "INT64"), S("session_name"), S("program"), S("business_line"), S("status_code"), S("status"),
+    S("week_start", "INT64"), S("week_end", "INT64"), S("session_start", "DATE"), S("session_end", "DATE"),
+    S("gender"), S("camp_grade"), S("school_grade"), S("school"), S("years_as_camper", "INT64"), S("built_at", "TIMESTAMP"),
+  ],
+  person_bookings: [
+    S("person_id", "STRING", "REQUIRED"), S("booking_uuid", "STRING", "REQUIRED"), S("season", "INT64"), S("business_line"), S("company"), S("item_name"), S("status"),
+    S("service_date", "DATE"), S("booked_date", "DATE"), S("guests", "INT64"), S("customer_breakdown"), S("revenue_cents", "INT64"), S("built_at", "TIMESTAMP"),
+  ],
+  money_lines: [
+    S("person_id", "STRING", "REQUIRED"), S("season", "INT64"), S("line_type"), S("category"), S("item"), S("session_name"), S("post_date", "DATE"), S("amount_cents", "INT64"), S("built_at", "TIMESTAMP"),
+  ],
+  household_facts: [
+    S("household_id", "STRING", "REQUIRED"), S("season", "INT64"), S("lat", "FLOAT64"), S("lon", "FLOAT64"), S("distance_miles", "FLOAT64"),
+    S("parent_occupations", "STRING", "REPEATED"), S("heard_about"), S("built_at", "TIMESTAMP"),
+  ],
+  school_spellings: [S("entered", "STRING", "REQUIRED"), S("campers", "INT64"), S("built_at", "TIMESTAMP")],
 };
 /** Self-check only (scratch): the records' keys into the marts, to count the marts' totals in SQL. */
 const SCRATCH_SCHEMAS: Record<string, TableField[]> = {
@@ -50,6 +70,7 @@ const SCRATCH_SCHEMAS: Record<string, TableField[]> = {
 const REPLACED = new Set([
   "source_records", "people", "households", "household_members", "match_links", "match_guards", "build_state", "search_keys", "person_activity", "household_activity", "activity_keys",
   "aid_candidates", "household_aid", "aid_keys", "aid_rules_probe",
+  "camper_sessions", "person_bookings", "money_lines", "household_facts", "school_spellings",
 ]);
 
 const addr = (a: { line1: string | null; line2: string | null; city: string | null; state: string | null; zip: string | null } | null) => ({
@@ -358,6 +379,134 @@ export class BigQueryBuildStore implements BuildStore {
          ${linked ? "(SELECT IFNULL(SUM(cents * households), 0) FROM m)" : "0"} AS household_cents`,
     );
     return aidTotals(rows[0] ?? {});
+  }
+
+  // ---- PR 7b: full detail ----
+
+  private str(v: unknown) {
+    return typeof v === "string" && v ? v : null;
+  }
+  private date(v: unknown) {
+    if (v && typeof v === "object" && "value" in v) return String((v as { value: unknown }).value);
+    return this.str(v);
+  }
+  private int(v: unknown) {
+    return v === null || v === undefined || v === "" ? null : Number(v);
+  }
+  private bookingsWhere() {
+    return `b.service_date IS NOT NULL
+         AND b.booking_uuid IN (SELECT REGEXP_EXTRACT(source_id, r'[^:]+$') FROM \`${this.outDataset}.${this.out("source_records")}\` WHERE source = 'fareharbor')`;
+  }
+  private moneyWhere() {
+    return `type IN ('debit', 'credit') AND NOT is_reversed AND NOT is_reversal AND season IS NOT NULL AND person_hash IS NOT NULL`;
+  }
+
+  async readDetailMarts(): Promise<DetailMarts> {
+    const out: DetailMarts = { sessions: [], bookings: [], money: [], schools: [] };
+    if (await this.exists("marts", "fct_campminder_enrollments")) {
+      const rows = await this.query(
+        `SELECT camper_hash, season, session_name, program, business_line, status_code, status, week_start, week_end,
+           CAST(session_start AS STRING) AS session_start, CAST(session_end AS STRING) AS session_end,
+           gender, camp_grade, school_grade, school, parent_occupations, heard_about, years_as_camper, home_lat, home_lon
+         FROM \`marts.fct_campminder_enrollments\`
+         WHERE camper_hash IS NOT NULL AND season IS NOT NULL AND session_name IS NOT NULL`,
+      );
+      for (const r of rows) {
+        out.sessions.push({
+          camperHash: String(r.camper_hash), season: Number(r.season), sessionName: String(r.session_name), program: this.str(r.program),
+          businessLine: String(r.business_line ?? "unassigned"), statusCode: String(r.status_code ?? ""), status: this.str(r.status),
+          weekStart: this.int(r.week_start), weekEnd: this.int(r.week_end), start: this.str(r.session_start), end: this.str(r.session_end),
+          gender: this.str(r.gender), campGrade: this.str(r.camp_grade), schoolGrade: this.str(r.school_grade), school: cleanSchool(this.str(r.school)),
+          parentOccupations: ((r.parent_occupations as string[] | null) ?? []).filter(Boolean), heardAbout: this.str(r.heard_about),
+          yearsAsCamper: this.int(r.years_as_camper), homeLat: r.home_lat === null || r.home_lat === undefined ? null : Number(r.home_lat), homeLon: r.home_lon === null || r.home_lon === undefined ? null : Number(r.home_lon),
+        });
+      }
+      const schools = await this.query(
+        `SELECT school AS entered, COUNT(DISTINCT IF(status_code = 'EN', camper_hash, NULL)) AS campers
+         FROM \`marts.fct_campminder_enrollments\` WHERE school IS NOT NULL GROUP BY 1`,
+      );
+      for (const r of schools) {
+        const entered = cleanSchool(this.str(r.entered));
+        if (entered) out.schools.push({ entered: String(r.entered), campers: Number(r.campers ?? 0) });
+      }
+    }
+    if ((await this.exists("marts", "fct_fareharbor_bookings")) && (await this.exists(this.outDataset, this.out("source_records")))) {
+      // b.* so the bookings read works before and after customer_breakdown joins the mart.
+      const rows = await this.query(
+        `SELECT b.*, EXTRACT(YEAR FROM b.service_date) AS visit_year, CAST(b.service_date AS STRING) AS service_day, CAST(b.booked_date AS STRING) AS booked_day,
+           IF(b.amounts_hidden, NULL, CAST(ROUND(b.revenue * 100) AS INT64)) AS revenue_cents
+         FROM \`marts.fct_fareharbor_bookings\` b WHERE ${this.bookingsWhere()}`,
+      );
+      for (const r of rows) {
+        out.bookings.push({
+          bookingUuid: String(r.booking_uuid), season: Number(r.visit_year), businessLine: String(r.business_line ?? "unassigned"), company: String(r.company ?? ""),
+          item: String(r.item_name ?? "(no item)"), status: this.str(r.status), serviceDate: this.str(r.service_day), bookedDate: this.str(r.booked_day),
+          guests: Number(r.guests ?? 0), customerBreakdown: this.str(r.customer_breakdown), revenueCents: this.int(r.revenue_cents),
+        });
+      }
+    }
+    if (await this.exists("marts", "fct_campminder_transactions")) {
+      const rows = await this.query(
+        `SELECT person_hash, season, type AS line_type, category, item, session_name, CAST(post_date AS STRING) AS post_day, CAST(ROUND(amount * 100) AS INT64) AS cents
+         FROM \`marts.fct_campminder_transactions\` WHERE ${this.moneyWhere()}`,
+      );
+      for (const r of rows) {
+        out.money.push({
+          personHash: String(r.person_hash), season: Number(r.season), type: r.line_type === "credit" ? "credit" : "debit", category: this.str(r.category),
+          item: this.str(r.item), sessionName: this.str(r.session_name), postDate: this.str(r.post_day), cents: Number(r.cents ?? 0),
+        });
+      }
+    }
+    return out;
+  }
+
+  async writeDetails(res: DetailResult, builtAt: string) {
+    await this.load("camper_sessions", res.camperSessions.map((x) => ({
+      person_id: x.personId, season: x.season, session_name: x.sessionName, program: x.program, business_line: x.businessLine, status_code: x.statusCode, status: x.status,
+      week_start: x.weekStart, week_end: x.weekEnd, session_start: x.start, session_end: x.end, gender: x.gender, camp_grade: x.campGrade, school_grade: x.schoolGrade,
+      school: x.school, years_as_camper: x.yearsAsCamper, built_at: builtAt,
+    })));
+    await this.load("person_bookings", res.personBookings.map((b) => ({
+      person_id: b.personId, booking_uuid: b.bookingUuid, season: b.season, business_line: b.businessLine, company: b.company, item_name: b.item, status: b.status,
+      service_date: b.serviceDate, booked_date: b.bookedDate, guests: b.guests, customer_breakdown: b.customerBreakdown, revenue_cents: b.revenueCents, built_at: builtAt,
+    })));
+    await this.load("money_lines", res.moneyLines.map((m) => ({
+      person_id: m.personId, season: m.season, line_type: m.type, category: m.category, item: m.item, session_name: m.sessionName, post_date: m.postDate, amount_cents: m.cents, built_at: builtAt,
+    })));
+    await this.load("household_facts", res.householdFacts.map((h) => ({
+      household_id: h.householdId, season: h.season, lat: h.lat, lon: h.lon, distance_miles: h.distanceMiles, parent_occupations: h.parentOccupations, heard_about: h.heardAbout, built_at: builtAt,
+    })));
+    await this.load("school_spellings", res.schools.map((x) => ({ entered: x.entered, campers: x.campers, built_at: builtAt })));
+  }
+
+  async readDetailCounts(): Promise<DetailCounts> {
+    const t = (n: string) => `\`${this.outDataset}.${this.out(n)}\``;
+    const rows = await this.query(
+      `SELECT (SELECT COUNT(*) FROM ${t("camper_sessions")}) AS sessions, (SELECT COUNT(*) FROM ${t("person_bookings")}) AS bookings,
+         (SELECT COUNT(*) FROM ${t("money_lines")}) AS money_lines, (SELECT IFNULL(SUM(amount_cents), 0) FROM ${t("money_lines")}) AS money_cents`,
+    );
+    const r = rows[0] ?? {};
+    return { sessions: Number(r.sessions ?? 0), bookings: Number(r.bookings ?? 0), moneyLines: Number(r.money_lines ?? 0), moneyCents: Number(r.money_cents ?? 0) };
+  }
+
+  /** Scratch only: loads the keys, then counts the marts' own rows for them in SQL. */
+  async martDetailCountsFor(keys: ActivityKey[]): Promise<DetailCounts> {
+    if (!this.prefix) throw new Error("only the self-check's scratch store counts mart totals");
+    await this.load("activity_keys", keys.map((k) => ({ kind: k.kind, activity_key: k.key })));
+    const k = `\`${this.outDataset}.${this.out("activity_keys")}\``;
+    const has = async (t: string) => this.exists("marts", t);
+    const [e, b, m] = [await has("fct_campminder_enrollments"), await has("fct_fareharbor_bookings"), await has("fct_campminder_transactions")];
+    const rows = await this.query(
+      `WITH k AS (SELECT DISTINCT kind, activity_key FROM ${k})${m ? `,
+       m AS (SELECT CAST(ROUND(t.amount * 100) AS INT64) AS cents FROM \`marts.fct_campminder_transactions\` t JOIN k ON k.kind = 'camper' AND k.activity_key = t.person_hash WHERE ${this.moneyWhere()})` : ""}
+       SELECT
+         ${e ? `(SELECT COUNT(*) FROM \`marts.fct_campminder_enrollments\` x JOIN k ON k.kind = 'camper' AND k.activity_key = x.camper_hash WHERE x.season IS NOT NULL AND x.session_name IS NOT NULL)` : "0"} AS sessions,
+         ${b ? `(SELECT COUNT(*) FROM \`marts.fct_fareharbor_bookings\` x JOIN k ON k.kind = 'booking' AND k.activity_key = x.booking_uuid WHERE x.service_date IS NOT NULL)` : "0"} AS bookings,
+         ${m ? "(SELECT COUNT(*) FROM m)" : "0"} AS money_lines,
+         ${m ? "(SELECT IFNULL(SUM(cents), 0) FROM m)" : "0"} AS money_cents`,
+    );
+    const r = rows[0] ?? {};
+    return { sessions: Number(r.sessions ?? 0), bookings: Number(r.bookings ?? 0), moneyLines: Number(r.money_lines ?? 0), moneyCents: Number(r.money_cents ?? 0) };
   }
 
   /** Self-check only: drop this store's scratch tables. */

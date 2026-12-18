@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
-import { CRM_SEARCH_KIND_LABELS, CRM_SEARCH_LIMIT, businessLineLabel, isBusinessLineOrUnassigned, type CrmActivityRow, type CrmHouseholdRef } from "@dash/shared";
-import { useCrmHousehold, useCrmPerson, useCrmSearch, useCustomersMe } from "../lib/customers";
+import { CRM_SEARCH_KIND_LABELS, CRM_SEARCH_LIMIT, type CrmHouseholdRef } from "@dash/shared";
+import { canSeeSensitive, useCrmHousehold, useCrmPerson, useCrmSearch, useCustomersMe } from "../lib/customers";
+import { BookingsTab, CampTab, DetailTabs, KeyFacts, MapCard, MoneyTab, SeasonTimeline, SourcesTab } from "./CrmDetail";
 import type { CrmRemoveResponse } from "@dash/shared";
-import { addressText, consentText, Facts, kindLabel, n, nameOf, Page, plural, Problem, SimpleTable, sourcesText } from "./Customers";
+import { addressText, consentText, kindLabel, n, nameOf, Page, plural, Problem, SimpleTable, sourcesText } from "./Customers";
 import { AidSection, NotesSection, RemovedChecklist, RemoveSection } from "./CrmSensitive";
 
 /**
@@ -20,7 +21,6 @@ let lastSearch = "";
 
 const ROLE_LABELS: Record<string, string> = { camper: "Camper", guardian: "Parent / guardian", other: "Other" };
 const roleLabel = (r: string) => ROLE_LABELS[r] ?? r;
-const lineLabel = (l: string) => (isBusinessLineOrUnassigned(l) ? businessLineLabel(l) : l);
 
 function HouseholdLinks({ refs }: { refs: CrmHouseholdRef[] }) {
   if (refs.length === 0) return <>–</>;
@@ -103,55 +103,15 @@ export function SearchPage() {
   );
 }
 
-function ActivityTable({ rows, household }: { rows: CrmActivityRow[]; household?: boolean }) {
-  const total = (k: "campSessions" | "bookings" | "guests") => rows.reduce((a, r) => a + r[k], 0);
-  return (
-    <>
-      <SimpleTable head={["Season", "Business line", ...(household ? ["Campers#"] : []), "Camp sessions#", "Bookings#", "Guests#"]} empty={rows.length === 0}>
-        {rows.map((r) => (
-          <tr key={`${r.season}|${r.businessLine}`}>
-            <td>{r.season}</td>
-            <td>{lineLabel(r.businessLine)}</td>
-            {household && <td className="num">{r.campers ? n(r.campers) : ""}</td>}
-            <td className="num">{r.campSessions ? n(r.campSessions) : ""}</td>
-            <td className="num">{r.bookings ? n(r.bookings) : ""}</td>
-            <td className="num">{r.guests ? n(r.guests) : ""}</td>
-          </tr>
-        ))}
-      </SimpleTable>
-      <p className="hint">
-        {rows.length > 0 && (
-          <>
-            In all:{" "}
-            {[total("campSessions") ? plural(total("campSessions"), "camp session") : "", total("bookings") ? `${plural(total("bookings"), "booking")} with ${plural(total("guests"), "guest")}` : ""]
-              .filter(Boolean)
-              .join(", ")}
-            .{" "}
-          </>
-        )}
-        Camp sessions are enrolled Campminder sessions by Campminder season; FareHarbor bookings (not counting cancelled ones) by the year of the visit. Updated every hour.
-      </p>
-    </>
-  );
-}
-
 function BackToSearch() {
   return <Link to="/crm">← Search</Link>;
 }
 
-/** Admins also get a link to how the records were matched. */
-function MatchDetails({ to }: { to: string }): ReactNode {
-  const me = useCustomersMe();
-  return me.data?.level === "admin" ? (
-    <>
-      {" · "}
-      <Link to={to}>Match details</Link>
-    </>
-  ) : null;
-}
-
 export function CrmPersonPage() {
   const { id } = useParams();
+  const me = useCustomersMe();
+  const admin = me.data?.level === "admin";
+  const sensitive = canSeeSensitive(me.data?.level);
   const [removed, setRemoved] = useState<CrmRemoveResponse | null>(null);
   const { data, error } = useCrmPerson(removed ? undefined : id);
   const p = data?.person;
@@ -163,20 +123,25 @@ export function CrmPersonPage() {
       </Page>
     );
   }
+  const d = data?.detail;
+  const latest = d?.camperSeasons[0];
+  const names = new Map(p ? [[p.personId, nameOf(p.firstName, p.lastName)]] : []);
   return (
-    <Page
-      title={p ? nameOf(p.firstName, p.lastName) : "Person"}
-      back={<BackToSearch />}
-      note={p ? <>{kindLabel(p.kind)}<MatchDetails to={`/crm/preview/person/${p.personId}`} /></> : undefined}
-    >
+    <Page title={p ? nameOf(p.firstName, p.lastName) : "Person"} back={<BackToSearch />} note={p ? kindLabel(p.kind) : undefined}>
       <Problem error={error} />
-      {data && p && (
+      {data && p && d && (
         <>
-          <Facts
-            rows={[
-              ["Kind", kindLabel(p.kind)],
+          <KeyFacts
+            items={[
               ...(camper
-                ? ([["Birth year", p.birthYear ? String(p.birthYear) : "–"]] as Array<[string, ReactNode]>)
+                ? ([
+                    ["Birth year", p.birthYear ? String(p.birthYear) : "–"],
+                    ["Years as a camper", latest?.yearsAsCamper ? String(latest.yearsAsCamper) : null],
+                    ["School", latest?.school ?? null],
+                    ["School grade", latest?.schoolGrade ? `${latest.schoolGrade} (${latest.season})` : null],
+                    ["Camp grade", latest?.campGrade ?? null],
+                    ["Gender", latest?.gender ?? null],
+                  ] as Array<[string, ReactNode]>)
                 : ([
                     ["Emails", p.emails.join(", ") || "–"],
                     ["Phones", p.phones.join(", ") || "–"],
@@ -197,10 +162,26 @@ export function CrmPersonPage() {
               ],
             ]}
           />
-          <h2 className="section-title">Activity by season</h2>
-          <ActivityTable rows={data.activity} />
-          <NotesSection kind="person" id={p.personId} />
-          <RemoveSection personId={p.personId} onRemoved={setRemoved} />
+          <SeasonTimeline activity={data.activity} detail={d} />
+          <DetailTabs
+            tabs={[
+              { id: "camp", label: "Camp", show: d.sessions.length > 0, render: () => <CampTab detail={d} names={names} /> },
+              { id: "bookings", label: "Bookings", show: d.bookings.length > 0, render: () => <BookingsTab bookings={d.bookings} admin={admin} /> },
+              { id: "money", label: "Money", show: admin && (d.sessions.length > 0 || d.bookings.length > 0), render: () => <MoneyTab kind="person" id={p.personId} names={names} /> },
+              { id: "notes", label: "Notes", show: sensitive, render: () => <NotesSection kind="person" id={p.personId} /> },
+              {
+                id: "sources",
+                label: "Sources",
+                show: admin,
+                render: () => (
+                  <>
+                    <SourcesTab kind="person" id={p.personId} />
+                    <RemoveSection personId={p.personId} onRemoved={setRemoved} />
+                  </>
+                ),
+              },
+            ]}
+          />
         </>
       )}
     </Page>
@@ -209,40 +190,67 @@ export function CrmPersonPage() {
 
 export function CrmHouseholdPage() {
   const { id } = useParams();
+  const me = useCustomersMe();
+  const admin = me.data?.level === "admin";
+  const sensitive = canSeeSensitive(me.data?.level);
   const { data, error } = useCrmHousehold(id);
   const h = data?.household;
+  const d = data?.detail;
+  const f = data?.facts ?? null;
+  const names = new Map((data?.members ?? []).map((m) => [m.personId, nameOf(m.firstName, m.lastName)]));
   return (
-    <Page title={h?.label ?? "Household"} back={<BackToSearch />} note={h ? <>{plural(h.memberCount, "member")}<MatchDetails to={`/crm/preview/household/${h.householdId}`} /></> : undefined}>
+    <Page title={h?.label ?? "Household"} back={<BackToSearch />} note={h ? plural(h.memberCount, "member") : undefined}>
       <Problem error={error} />
-      {data && h && (
+      {data && h && d && (
         <>
-          <Facts
-            rows={[
-              ["Address", addressText(h.address)],
-              ["Members", `${n(h.memberCount)} (${plural(h.camperCount, "camper")}, ${plural(h.guardianCount, "parent")})`],
-              ["First season", h.firstSeason ? String(h.firstSeason) : "–"],
-              ["Latest season", h.latestSeason ? String(h.latestSeason) : "–"],
+          <div className="crm-header">
+            <div>
+              <KeyFacts
+                items={[
+                  ["Address", addressText(h.address)],
+                  ["Distance to Poolesville", f?.distanceMiles != null ? `${f.distanceMiles.toFixed(1)} miles` : null],
+                  ["Members", `${n(h.memberCount)} (${plural(h.camperCount, "camper")}, ${plural(h.guardianCount, "parent")})`],
+                  ["First season", h.firstSeason ? String(h.firstSeason) : "–"],
+                  ["Latest season", h.latestSeason ? String(h.latestSeason) : "–"],
+                  ["How they heard about us", f?.heardAbout ?? null],
+                  ["Parents' occupations", f?.parentOccupations.length ? f.parentOccupations.join(", ") : null],
+                ]}
+              />
+              <div className="member-chips">
+                {data.members.map((m) => (
+                  <span key={m.personId}>
+                    <Link to={`/crm/person/${m.personId}`}>{nameOf(m.firstName, m.lastName)}</Link>{" "}
+                    <span className="muted">
+                      {roleLabel(m.role).toLowerCase()}
+                      {m.birthYear ? `, born ${m.birthYear}` : ""}
+                      {m.emails[0] ? ` · ${m.emails.join(", ")}` : ""}
+                      {m.phones[0] ? ` · ${m.phones.join(", ")}` : ""}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            </div>
+            {f?.location && <MapCard location={f.location} distanceMiles={f.distanceMiles} />}
+          </div>
+          <SeasonTimeline activity={data.activity} detail={d} />
+          <DetailTabs
+            tabs={[
+              { id: "camp", label: "Camp", show: d.sessions.length > 0, render: () => <CampTab detail={d} names={names} /> },
+              { id: "bookings", label: "Bookings", show: d.bookings.length > 0, render: () => <BookingsTab bookings={d.bookings} admin={admin} names={names} /> },
+              {
+                id: "money",
+                label: admin ? "Money" : "Financial aid",
+                show: admin || sensitive,
+                render: () => (
+                  <MoneyTab kind="household" id={h.householdId} names={names}>
+                    <AidSection householdId={h.householdId} />
+                  </MoneyTab>
+                ),
+              },
+              { id: "notes", label: "Notes", show: sensitive, render: () => <NotesSection kind="household" id={h.householdId} /> },
+              { id: "sources", label: "Sources", show: admin, render: () => <SourcesTab kind="household" id={h.householdId} /> },
             ]}
           />
-          <h2 className="section-title">Members</h2>
-          <SimpleTable head={["Name", "Role", "Birth year", "Emails", "Phones", "Found in"]} empty={data.members.length === 0}>
-            {data.members.map((m) => (
-              <tr key={m.personId}>
-                <td>
-                  <Link to={`/crm/person/${m.personId}`}>{nameOf(m.firstName, m.lastName)}</Link>
-                </td>
-                <td>{roleLabel(m.role)}</td>
-                <td>{m.birthYear ?? ""}</td>
-                <td>{m.emails.join(", ")}</td>
-                <td>{m.phones.join(", ")}</td>
-                <td>{sourcesText(m.sources)}</td>
-              </tr>
-            ))}
-          </SimpleTable>
-          <h2 className="section-title">Activity by season</h2>
-          <ActivityTable rows={data.activity} household />
-          <AidSection householdId={h.householdId} />
-          <NotesSection kind="household" id={h.householdId} />
         </>
       )}
     </Page>

@@ -1,10 +1,11 @@
 import type { AidRule } from "@dash/shared";
-import { DEMO_BOOKINGS, DEMO_CAMP_SESSIONS, DEMO_CREDITS } from "../demo.js";
+import { DEMO_BOOKINGS, DEMO_CAMP_SESSIONS, DEMO_CAMPER_FACTS, DEMO_CHARGES, DEMO_CREDITS } from "../demo.js";
 import { keyedHash } from "../keyedHash.js";
 import type { ContactRecord } from "../types.js";
 import type { ActivityKey, ActivityResult, BookingActivityRow, CampActivityRow } from "./activity.js";
 import { aidMatches, type AidCreditRow, type AidResult } from "./aid.js";
 import type { BuildResult, MatchSettings, PreviousIds } from "./build.js";
+import type { DetailMarts, DetailResult, MartMoneyLine, MartSession } from "./details.js";
 import { DEFAULT_SETTINGS } from "./build.js";
 
 export interface ActivityTotals {
@@ -21,6 +22,14 @@ export interface AidTotals {
   itemCents: number;
   householdLines: number;
   householdCents: number;
+}
+
+/** Row counts of the copied detail tables (PR 7b), or the marts' own for the same people. */
+export interface DetailCounts {
+  sessions: number;
+  bookings: number;
+  moneyLines: number;
+  moneyCents: number;
 }
 
 /** Where the matching build reads source contacts and writes the `customers` tables. */
@@ -58,6 +67,70 @@ export interface BuildStore {
   readAidTotals(): Promise<AidTotals>;
   /** Self-check: the marts' own aid totals for these campers and rules, counted in SQL. */
   martAidTotalsFor(keys: Array<{ key: string; households: number }>, rules: AidRule[]): Promise<AidTotals>;
+  /** PR 7b: sessions (any status), bookings with a contact record, charges and credits, school spellings (marts, read only). */
+  readDetailMarts(): Promise<DetailMarts>;
+  /** Replaces camper_sessions, person_bookings, money_lines, household_facts and school_spellings. */
+  writeDetails(result: DetailResult, builtAt: string): Promise<void>;
+  /** Row counts of this store's copied tables (self-check). */
+  readDetailCounts(): Promise<DetailCounts>;
+  /** Self-check: the marts' own counts for these records' keys, counted in SQL. */
+  martDetailCountsFor(keys: ActivityKey[]): Promise<DetailCounts>;
+}
+
+const addDaysIso = (iso: string, days: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+
+/** The demo marts' detail rows (PR 7b), hashed with `key`. */
+function demoDetails(key: string): DetailMarts {
+  const sessions: MartSession[] = [];
+  const index = new Map<string, number>();
+  for (const r of DEMO_CAMP_SESSIONS) {
+    const k = `${r.personId}|${r.season}|${r.businessLine}`;
+    const w = (index.get(k) ?? 0) + 1;
+    index.set(k, w);
+    const f = DEMO_CAMPER_FACTS[r.personId];
+    const camp = r.businessLine === "camp";
+    const base = r.season === 2025 ? "2025-06-16" : "2026-06-15";
+    const status: Record<string, string> = { EN: "Enrolled", CN: "Cancelled", WL: "Waitlisted" };
+    sessions.push({
+      camperHash: keyedHash(r.personId, key),
+      season: r.season,
+      sessionName: camp ? `Farm Week ${w}` : "Saturday Explorers",
+      program: camp ? (w % 2 ? "Farm" : "Woods") : "Explorers",
+      businessLine: r.businessLine,
+      statusCode: r.statusCode,
+      status: status[r.statusCode] ?? r.statusCode,
+      weekStart: camp ? w : null,
+      weekEnd: camp ? w : null,
+      start: camp ? addDaysIso(base, 7 * (w - 1)) : `${r.season - 1}-10-04`,
+      end: camp ? addDaysIso(base, 7 * (w - 1) + 4) : `${r.season}-05-16`,
+      gender: f?.gender ?? null,
+      campGrade: f ? String(Number(f.schoolGrade[r.season] ?? 0) + 1) : null,
+      schoolGrade: f?.schoolGrade[r.season] ?? null,
+      school: f?.school[r.season] ?? null,
+      parentOccupations: f?.occupations ?? [],
+      heardAbout: f?.heardAbout ?? null,
+      yearsAsCamper: r.season - 2024,
+      homeLat: f?.homeLat ?? null,
+      homeLon: f?.homeLon ?? null,
+    });
+  }
+  const money: MartMoneyLine[] = [
+    ...DEMO_CHARGES.map((c) => ({ personHash: keyedHash(c.personId, key), season: c.season, type: "debit" as const, category: c.category, item: c.item, sessionName: c.sessionName, postDate: `${c.season}-02-01`, cents: Math.round(c.amount * 100) })),
+    ...DEMO_CREDITS.filter((c) => c.type === "credit" && !c.isReversed && !c.isReversal && c.personId).map((c) => ({
+      personHash: keyedHash(c.personId!, key), season: c.season, type: "credit" as const, category: c.category, item: c.item?.replace(/\bWeek \d+\s*/, "") ?? null, sessionName: null, postDate: `${c.season}-03-01`, cents: Math.round(c.amount * 100),
+    })),
+  ];
+  const schools = new Map<string, Set<string>>();
+  for (const s of sessions) if (s.school && s.statusCode === "EN") schools.set(s.school, (schools.get(s.school) ?? new Set()).add(s.camperHash));
+  return {
+    sessions,
+    bookings: DEMO_BOOKINGS.map((b) => ({
+      bookingUuid: b.bookingUuid, season: b.serviceYear, businessLine: b.businessLine, company: "demo", item: b.item, status: b.status,
+      serviceDate: `${b.serviceYear}-10-17`, bookedDate: `${b.serviceYear}-09-01`, guests: b.guests, customerBreakdown: b.breakdown, revenueCents: b.revenue === null ? null : Math.round(b.revenue * 100),
+    })),
+    money,
+    schools: [...schools].map(([entered, c]) => ({ entered, campers: c.size })).sort((a, b) => b.campers - a.campers || a.entered.localeCompare(b.entered)),
+  };
 }
 
 /** The demo marts' rows as the BigQuery reads give them, hashed with `key`. */
@@ -82,7 +155,7 @@ export function demoMarts(key: string) {
     credits.set(k, row);
   }
   const bookings: BookingActivityRow[] = DEMO_BOOKINGS.filter((b) => b.status !== "cancelled").map((b) => ({ bookingUuid: b.bookingUuid, season: b.serviceYear, businessLine: b.businessLine, guests: b.guests }));
-  return { camp: [...camp.values()], bookings, aidCredits: [...credits.values()] };
+  return { camp: [...camp.values()], bookings, aidCredits: [...credits.values()], details: demoDetails(key) };
 }
 
 export class MemoryBuildStore implements BuildStore {
@@ -92,7 +165,8 @@ export class MemoryBuildStore implements BuildStore {
   writes = 0;
   activity: ActivityResult | null = null;
   activityWrites = 0;
-  marts: { camp: CampActivityRow[]; bookings: BookingActivityRow[]; aidCredits?: AidCreditRow[] } = { camp: [], bookings: [] };
+  marts: { camp: CampActivityRow[]; bookings: BookingActivityRow[]; aidCredits?: AidCreditRow[]; details?: DetailMarts } = { camp: [], bookings: [] };
+  details: DetailResult | null = null;
   removals: string[] = [];
   aidRules: AidRule[] = [];
   aid: AidResult | null = null;
@@ -175,5 +249,22 @@ export class MemoryBuildStore implements BuildStore {
       if (w && matches(r)) (t.householdLines += r.lines * w), (t.householdCents += r.cents * w);
     }
     return t;
+  }
+  async readDetailMarts(): Promise<DetailMarts> {
+    return this.marts.details ?? { sessions: [], bookings: [], money: [], schools: [] };
+  }
+  async writeDetails(result: DetailResult) {
+    this.details = result;
+  }
+  async readDetailCounts(): Promise<DetailCounts> {
+    const d = this.details;
+    return { sessions: d?.camperSessions.length ?? 0, bookings: d?.personBookings.length ?? 0, moneyLines: d?.moneyLines.length ?? 0, moneyCents: d?.moneyLines.reduce((a, m) => a + m.cents, 0) ?? 0 };
+  }
+  async martDetailCountsFor(keys: ActivityKey[]): Promise<DetailCounts> {
+    const d = await this.readDetailMarts();
+    const campers = new Set(keys.filter((k) => k.kind === "camper").map((k) => k.key));
+    const uuids = new Set(keys.filter((k) => k.kind === "booking").map((k) => k.key));
+    const money = d.money.filter((m) => campers.has(m.personHash));
+    return { sessions: d.sessions.filter((s) => campers.has(s.camperHash)).length, bookings: d.bookings.filter((b) => uuids.has(b.bookingUuid)).length, moneyLines: money.length, moneyCents: money.reduce((a, m) => a + m.cents, 0) };
   }
 }

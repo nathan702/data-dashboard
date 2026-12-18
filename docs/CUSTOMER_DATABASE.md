@@ -115,7 +115,19 @@ rule that matched each one.
 - **Campers (minors):** first and last name (needed to tell siblings apart
   and to match), **age on June 1 of next summer and birth year** worked out
   on import, and their camp history from the marts. Not stored: birth date,
-  school, gender, grade, photos.
+  photos. *Changed 2026-12-18, approved by the user (PR 7b):* school (named
+  as on Settings → Schools), school grade, camp grade and gender per season,
+  and years as a camper are now copied from the marts and shown to every CRM
+  viewer.
+- **Households (PR 7b, approved 2026-12-18):** parents' occupation
+  categories (never the answers), "How did you hear about us" (the dropdown
+  choice only, never the text added to it), and the home's location
+  **rounded to about 100 m** with its distance to Poolesville, from
+  Campminder's primary home. The map on the household page asks
+  OpenStreetMap for tiles only; no name or address is sent.
+- **Money (PR 7b, admins only):** Campminder charges and credits per season
+  with their line items, and FareHarbor booking totals. Payments, refunds
+  and balances owed are not copied.
 
 Per **household**: household id, members and their roles (a camper can belong
 to two households), address, and summaries worked out from the marts: first
@@ -159,14 +171,17 @@ Never stored:
 - Full birth dates, Social Security numbers.
 - Source free-text (FareHarbor custom-field answers, HubSpot notes and
   emails, Campminder text answers) unless decided per source.
-- Campminder balances owed per family.
+- Campminder balances owed per family (PR 7b copies charges and credits
+  only, never payments or refunds, so no balance can be worked out).
 - Downloaded contact files: the app has no CSV or "copy emails" for
   contact lists (wish 7). Audiences go to the email tool through the sync.
 
 Safeguards:
 
-- **Two access levels.** *Viewers* see contact details, activity, tags and
-  campaigns. **Notes and financial aid** need the *sensitive* level, given
+- **Two access levels.** *Viewers* see contact details, activity (with the
+  camper and household details above, since 2026-12-18), tags and
+  campaigns. Money is for admins only, and opening it is logged
+  (`money_view`). **Notes and financial aid** need the *sensitive* level, given
   per person on the access list. Admins have it.
 - The notes box says what not to write (medical, custody, card details) and
   the self-check counts notes that look like a card number or SSN (count only).
@@ -644,6 +659,54 @@ PR (below). Decisions made while building:
 
 **PR 8b · Tags.** Admin-managed tag list (section 3.3) on people and
 households; its own plan first.
+
+**PR 7b · Full person and household detail** (built). Privacy design 3.3
+and 3.4 changed on 2026-12-18, approved by the user (above). Decisions made
+while building:
+- *Copied tables* (the build, every run, for the people of the latest build
+  only, so removed people are never copied; `BUILD_VERSION` 5):
+  `customers.camper_sessions` (every Campminder session of a matched camper,
+  any status, with school as entered, grades, gender, years as a camper),
+  `person_bookings` (FareHarbor bookings of a matched contact record,
+  cancelled ones too, with guests by type and the amount),
+  `money_lines` (Campminder debits and credits keyed by the camper's
+  `person_hash`, not reversed and not a reversal; never payments or
+  refunds), `household_facts` (rounded location, distance, occupations,
+  how they heard) and `school_spellings` (the dashboard's Settings →
+  Schools list: each spelling and its enrolled campers).
+- *Guest types:* `marts.fct_fareharbor_bookings` gains `customer_breakdown`
+  ("2 Adult, 1 Child", counts only); no grant changes.
+- *Household facts* come from the household's campers' latest season, and
+  only for households with a primary-family (F1) parent or no Campminder
+  parent at all: Campminder's home, occupations and answer are the primary
+  family's, so an alternate-family (F2) home doesn't get them. Distance is
+  straight-line miles to Poolesville's centre (39.1459, −77.4169), worked
+  out before rounding; stored location is rounded to 3 decimals.
+- *Schools* are named at read time as on Settings → Schools: customers-api
+  reads Firestore `config/schools` and the official directory the dashboard
+  ships (copied into this image as `data/official-schools.json`), and
+  resolves the spellings in `school_spellings`, so a renamed or merged
+  school shows at once. Seasons' Campminder start dates (`config/seasons`)
+  give the camp week grid its weeks.
+- *Pages:* one frame for both: header, key-facts strip, timeline (one
+  column per season), then tabs: Camp (week grid per season from
+  `campminderCalendar`, sticky camper column, colour by program, not
+  enrolled sessions greyed with their status, long programs listed below),
+  Bookings (guest types, cancelled greyed, amounts for admins only), Money
+  (admins; per season with line items; on a household also the financial
+  aid of PR 8, which a sensitive non-admin sees there as "Financial aid"),
+  Notes (sensitive level) and Sources (admins: source records and links,
+  replacing the Match details link; Remove moved here). Empty tabs are
+  hidden. The household page adds members and a small map.
+- *API:* `GET /person/:id` and `/household/:id` gain `detail` (and `facts`);
+  booking amounts are removed for everyone but admins before sending.
+  `GET /person/:id/money` and `/household/:id/money` are admins only and
+  logged as `money_view` (lines in `row_count`). A test checks viewers and
+  the sensitive level never receive amounts, charges or credits.
+- *Self-check:* the build writes the copied tables to `_selfcheck_` scratch
+  tables for the latest real build, and their row counts (and money total)
+  must equal the marts' own for the same people, counted in SQL. The API's
+  adds the detail, money, school-naming and season-start reads.
 
 **PR 9 · Always/never merge rules** (only if the preview showed the need).
 
