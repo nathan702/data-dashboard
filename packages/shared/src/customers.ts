@@ -303,3 +303,121 @@ export interface CrmHouseholdDetail {
   members: CrmMember[];
   activity: CrmActivityRow[];
 }
+
+// ---- Notes, financial aid, removal (PR 8) ----
+
+/** Notes and financial aid need the sensitive level (admins have it); viewers never receive them. */
+export const NOTE_MAX_LENGTH = 2000;
+export const NOTE_TARGET_KINDS = ["person", "household"] as const;
+export type NoteTargetKind = (typeof NOTE_TARGET_KINDS)[number];
+
+export interface CrmNoteVersion {
+  /** The text before an edit; kept 30 days, then BigQuery deletes it. */
+  body: string;
+  writtenBy: string | null;
+  writtenAt: string | null;
+  replacedAt: string;
+}
+
+export interface CrmNote {
+  noteId: string;
+  targetKind: NoteTargetKind;
+  /** The person or household id when the note was written (ids can change when the build re-matches). */
+  targetId: string;
+  body: string;
+  createdBy: string | null;
+  createdAt: string | null;
+  editedBy: string | null;
+  editedAt: string | null;
+  /** Earlier text, newest first. */
+  versions: CrmNoteVersion[];
+}
+
+export interface CrmNotesResponse {
+  notes: CrmNote[];
+}
+
+/** Remove's reasons: a fixed list, never free text. */
+export const REMOVAL_REASONS = ["requested", "duplicate_or_test", "other"] as const;
+export type RemovalReason = (typeof REMOVAL_REASONS)[number];
+export const REMOVAL_REASON_LABELS: Record<RemovalReason, string> = {
+  requested: "Requested by the person",
+  duplicate_or_test: "Duplicate or test record",
+  other: "Other",
+};
+export const isRemovalReason = (v: unknown): v is RemovalReason => typeof v === "string" && (REMOVAL_REASONS as readonly string[]).includes(v);
+
+export interface CrmRemoveResponse {
+  removalId: string;
+  /** Source systems that still hold the person: the database can't delete there. */
+  sources: string[];
+  /** Identifiers (source records, emails, phones) stored as keyed hashes. */
+  identifiers: number;
+  /** Emails and phones left out because another person has them too. */
+  skippedShared: number;
+  notesDeleted: number;
+}
+
+export interface CrmRemovalRow {
+  removalId: string;
+  removedAt: string | null;
+  removedBy: string | null;
+  reason: string | null;
+  sources: string[];
+  identifiers: number;
+}
+
+export interface CrmRemovalsResponse {
+  removals: CrmRemovalRow[];
+}
+
+/** Financial aid per household and season (sensitive level). */
+export interface CrmAidRow {
+  season: number;
+  aid: boolean;
+  /** Dollars: the matching credits, reversed ones left out. */
+  amount: number;
+  lines: number;
+}
+
+export interface CrmAidResponse {
+  rows: CrmAidRow[];
+}
+
+export const AID_RULE_KINDS = ["category", "item"] as const;
+export type AidRuleKind = (typeof AID_RULE_KINDS)[number];
+export const AID_RULE_KIND_LABELS: Record<AidRuleKind, string> = { category: "Financial category", item: "Line item" };
+
+export interface AidRule {
+  kind: AidRuleKind;
+  value: string;
+}
+
+export const aidRulesSchema = z.object({
+  rules: z
+    .array(z.object({ kind: z.enum(AID_RULE_KINDS), value: z.string().trim().min(1).max(200) }))
+    .max(500),
+});
+
+/** A credit category or line item in Campminder's Financial report (the build counts them). */
+export interface AidCandidate {
+  kind: AidRuleKind;
+  value: string;
+  lines: number;
+  /** Dollars, reversed credits left out. */
+  total: number;
+}
+
+export interface AidSettingsResponse {
+  /** When the build last counted the candidates; null before it has. */
+  builtAt: string | null;
+  candidates: AidCandidate[];
+  rules: AidRule[];
+}
+
+/**
+ * Never an audience filter and never sent to the email tool
+ * (CUSTOMER_DATABASE.md 3.4). The field catalog (Phase 4) must refuse these;
+ * a test keeps it so.
+ */
+export const NEVER_FILTER_OR_EXPORT = ["financial_aid", "aid", "notes"] as const;

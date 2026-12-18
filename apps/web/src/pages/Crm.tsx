@@ -2,7 +2,9 @@ import { useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
 import { CRM_SEARCH_KIND_LABELS, CRM_SEARCH_LIMIT, businessLineLabel, isBusinessLineOrUnassigned, type CrmActivityRow, type CrmHouseholdRef } from "@dash/shared";
 import { useCrmHousehold, useCrmPerson, useCrmSearch, useCustomersMe } from "../lib/customers";
+import type { CrmRemoveResponse } from "@dash/shared";
 import { addressText, consentText, Facts, kindLabel, n, nameOf, Page, plural, Problem, SimpleTable, sourcesText } from "./Customers";
+import { AidSection, NotesSection, RemovedChecklist, RemoveSection } from "./CrmSensitive";
 
 /**
  * The CRM's pages for everyone on the customer access list (PR 7): Search,
@@ -150,9 +152,17 @@ function MatchDetails({ to }: { to: string }): ReactNode {
 
 export function CrmPersonPage() {
   const { id } = useParams();
-  const { data, error } = useCrmPerson(id);
+  const [removed, setRemoved] = useState<CrmRemoveResponse | null>(null);
+  const { data, error } = useCrmPerson(removed ? undefined : id);
   const p = data?.person;
   const camper = p?.kind === "camper";
+  if (removed) {
+    return (
+      <Page title="Removed" back={<BackToSearch />}>
+        <RemovedChecklist result={removed} />
+      </Page>
+    );
+  }
   return (
     <Page
       title={p ? nameOf(p.firstName, p.lastName) : "Person"}
@@ -189,6 +199,8 @@ export function CrmPersonPage() {
           />
           <h2 className="section-title">Activity by season</h2>
           <ActivityTable rows={data.activity} />
+          <NotesSection kind="person" id={p.personId} />
+          <RemoveSection personId={p.personId} onRemoved={setRemoved} />
         </>
       )}
     </Page>
@@ -229,6 +241,8 @@ export function CrmHouseholdPage() {
           </SimpleTable>
           <h2 className="section-title">Activity by season</h2>
           <ActivityTable rows={data.activity} household />
+          <AidSection householdId={h.householdId} />
+          <NotesSection kind="household" id={h.householdId} />
         </>
       )}
     </Page>

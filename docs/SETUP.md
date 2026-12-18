@@ -301,7 +301,9 @@ deployed automatically, as the `customers-build` account). Reads every
 tables, with the search keys; skipped when nothing changed since the last
 build. Then, on every run, it joins in activity from the marts (camp
 sessions by camper hash, FareHarbor bookings by booking id; PR 7) and
-replaces `person_activity` and `household_activity`. It reads the
+replaces `person_activity` and `household_activity`. It also writes the financial-aid
+candidates and `household_aid` from the Campminder credits ticked on
+Settings → Financial aid (PR 8), and leaves out removed people. It reads the
 `pseudonymization-key` secret for the camper hashes. Logs counts only
 (`build finished`: records, people, households, people in more than one
 source, links, blocked links, id changes; `activity refreshed`: rows, camper
@@ -338,8 +340,34 @@ which list or id, how many rows; for a search, what kind it was, never what
 was typed; never contact details). Errors are logged scrubbed: Cloud Run →
 Services → customers-api → Logs. Every deploy runs its self-check
 (`customers-api-check` job: every query, including each kind of search and
-both pages on the real tables, and an access-log row on a scratch table) and
-checks that the website refuses a request with no sign-in.
+both pages on the real tables, the note, removal and financial-aid queries,
+and round trips on scratch tables) and checks that the website refuses a
+request with no sign-in.
+
+**Notes, financial aid, removal** (PR 8; details in
+`CUSTOMER_DATABASE.md`, section 11). Opening, adding, editing or deleting
+notes, viewing aid, removing a person and undoing a removal are all written
+to the access log (ids and counts only).
+- *Notes* on a person or household are for admins (the Sensitive level is
+  admins only for now: leave Access → Sensitive empty). Never write medical,
+  custody, payment or card details; each deploy's self-check counts notes
+  that look like a card number or SSN. Delete is permanent (BigQuery time
+  travel, 7 days, is the only undo).
+- *Financial aid:* CRM → Settings → Financial aid. Tick the credit
+  categories or line items that count as aid and Save; the next hourly build
+  (:25) fills the household pages (admins only). Until something is ticked,
+  no aid shows.
+- *Remove:* on a person's page (admins), with a reason. They're hidden at
+  once and left out of the next ingest and build; the page lists the
+  sources where they still are, to delete them there by hand. Undo: CRM →
+  Access → Removals; they come back after the next ingest (:50) and build
+  (:25).
+
+Check from Cloud Shell (prints counts only):
+
+```bash
+bq query --use_legacy_sql=false --format=json 'SELECT (SELECT COUNT(*) FROM customers_admin.notes) AS notes, (SELECT COUNT(*) FROM customers_admin.aid_rules) AS aid_rules, (SELECT COUNT(*) FROM customers.household_aid WHERE aid) AS household_seasons_with_aid, (SELECT COUNT(DISTINCT removal_id) FROM customers_admin.removals) AS removals' | jq -r '.[0] | to_entries[] | "\(.key): \(.value | tostring)"'
+```
 
 **First admin (once):** in Cloud Shell, signed in as yourself, run this. It
 adds the account Cloud Shell is signed in with to `admins` and prints only

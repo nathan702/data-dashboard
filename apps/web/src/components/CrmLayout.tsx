@@ -24,6 +24,7 @@ export function CrmLayout() {
             <>
               <NavLink to="/crm/preview">Match preview</NavLink>
               <NavLink to="/crm/access">Access</NavLink>
+              <NavLink to="/crm/settings">Settings</NavLink>
             </>
           )}
         </nav>

@@ -20,6 +20,8 @@ export interface ContactStore {
   setCursor(key: string, value: string): Promise<void>;
   /** Removal hashes from `customers_admin.removals`; empty until that table exists. */
   removalHashes(): Promise<string[]>;
+  /** When a removal was last undone (customers_admin.removal_undos), or null. */
+  latestUndo(): Promise<string | null>;
 }
 
 /** Stable hash of what's stored, so unchanged rows can be told apart in logs. */
@@ -31,6 +33,7 @@ export class MemoryContactStore implements ContactStore {
   readonly tables = new Map<ContactTable, Map<string, ContactRecord>>();
   readonly cursors = new Map<string, string>();
   removals: string[] = [];
+  undoneAt: string | null = null;
   async ensureTables(source: ContactTable) {
     if (!this.tables.has(source)) this.tables.set(source, new Map());
   }
@@ -57,5 +60,8 @@ export class MemoryContactStore implements ContactStore {
   }
   async removalHashes() {
     return this.removals;
+  }
+  async latestUndo() {
+    return this.undoneAt;
   }
 }

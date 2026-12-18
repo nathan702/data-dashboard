@@ -205,6 +205,8 @@ An admin opens the person and chooses **Remove**. This:
    them there.
 
 An "undo" removes the hashes, and the person comes back at the next sync.
+(Built in PR 8: an email or phone another person also has is not hashed, so
+that removing one person can't drop a shared family address; see section 11.)
 
 ### 3.7 Other safeguards
 
@@ -582,9 +584,66 @@ keep Match preview and Access. Decisions made while building:
   exceeded". It now adds them one at a time; a test reads 300k rows and runs
   the build on 250k records.
 
-**PR 8 · Notes, tags, financial aid, removal.** Sensitive access level;
-notes (with 30-day previous versions); admin-managed tag list; financial aid
-with its Settings list; Remove (and undo) for admins.
+**PR 8 · Notes, financial aid, removal** (built). Tags moved to their own
+PR (below). Decisions made while building:
+- *Sensitive level:* kept in the code (`requireLevel("sensitive")`), but for
+  now only admins have it; leave Access → Sensitive empty.
+- *Notes* (`customers_admin.notes`: note id, target kind and id, the person's
+  source ids when written, text, author, created and edited times). A person
+  note follows its person through those source ids when the build renumbers
+  people. A household note follows the source records whose households are
+  exactly that household, so it doesn't jump to a camper's other home.
+  Editing moves the old text to `customers_admin.note_versions` (partitioned
+  by `replaced_at`, 30-day expiry). Delete is a hard delete; BigQuery's 7-day
+  time travel is the only undo. Max 2,000 characters; the box says what not
+  to write. Note text never goes into logs, even in error messages.
+  Endpoints: `GET`/`POST /customers-api/notes/:kind/:id`, `PUT`/`DELETE
+  /customers-api/notes/:noteId` (sensitive). Access log: `notes_open` (target
+  id, count), `note_add`, `note_edit`, `note_delete` (note id only). The API
+  self-check counts notes that look like a card number or SSN (count only).
+- *Financial aid:* Settings → Financial aid (admins; `GET`/`PUT
+  /customers-api/settings/aid`) lists every credit category and line item in
+  `marts.fct_campminder_transactions` (not reversed, not a reversal) with line
+  counts and totals; ticked ones are saved in `customers_admin.aid_rules`. A
+  line counts if its category **or** its line item is ticked (once). The
+  hourly build writes `customers.aid_candidates` and `customers.household_aid`
+  (household, season, aid, amount, lines), linked through the camper's
+  `person_hash`, to every household of the camper. Lines whose camper isn't in
+  the latest build are counted (`unlinkedLines` in the build log), not shown.
+  In the Financial report `family_hash` is the hash of Household ID (not
+  Primary Childhood ID as in the enrollments), which could serve as a fallback
+  link later; not used now. The household page shows aid to sensitive users
+  only (`GET /customers-api/household/:id/aid`, logged as `aid_view`). Aid is
+  never a filter or export (`NEVER_FILTER_OR_EXPORT` in `@dash/shared`; a
+  test keeps it so). The build self-check writes aid to `_selfcheck_` tables
+  and its totals must equal a direct count from the marts; with no rules
+  saved yet, every credit category stands in.
+- *Remove* (admins; `POST /customers-api/person/:id/remove`, body `{ reason }`
+  from a fixed list: requested, duplicate or test record, other). Writes a
+  person row (`person_id`, hidden from search and pages at once) and keyed
+  hashes of every source id; an email or phone is hashed only if **no other
+  person** in the latest build has it (decided: shared ids are skipped, and
+  the dialog says how many). Deletes the person's notes. Ingestion drops
+  matching records and the build leaves them out (`BUILD_VERSION` 4; the
+  removals are part of the build's fingerprint, so a removal reruns it). The
+  page then shows a checklist of the sources where the person still is.
+  Access log: `remove` (removal id, identifiers in `row_count`).
+- *Undo:* Access → Removals (admins; `GET /customers-api/removals`, `POST
+  /customers-api/removals/:id/undo`) lists when, by whom, reason and sources.
+  Undo deletes the removal's rows and records the time in
+  `customers_admin.removal_undos`; the next ingest re-reads the Campminder
+  sheet and forces a full FareHarbor read, so the person returns at the next
+  ingest and build. Access log: `removals_list`, `remove_undo` (removal id).
+- *Grants:* none new; `infra/setup.sh`'s dataset-level grants already cover
+  every table (the API creates the new `customers_admin` tables and columns
+  on start).
+- *Self-checks:* ingest adds "removal undos readable"; the build adds aid
+  write-and-totals and removals readable; the API adds the note, removal and
+  aid queries, and round trips (add, edit, delete note; remove and undo; save
+  aid rules) in `_selfcheck_` scratch tables.
+
+**PR 8b · Tags.** Admin-managed tag list (section 3.3) on people and
+households; its own plan first.
 
 **PR 9 · Always/never merge rules** (only if the preview showed the need).
 

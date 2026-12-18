@@ -81,6 +81,11 @@ export interface FareharborContactsConfig {
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
+  /**
+   * A removal was undone at this time (customers_admin.removal_undos): a full
+   * read that finished before it runs again, so the person's bookings return.
+   */
+  fullReadAfter?: string | null;
 }
 
 interface Counts {
@@ -265,7 +270,8 @@ export class FareharborContacts {
         // 2. Weekly: every booking again, for contact details edited since.
         const lastFull = await store.getCursor(doneKey);
         const pos = await store.getCursor(posKey);
-        if (!this.outOfTime() && (pos || !lastFull || now - Date.parse(lastFull) >= WEEK_MS)) {
+        const undone = this.cfg.fullReadAfter && lastFull ? Date.parse(lastFull) < Date.parse(this.cfg.fullReadAfter) : false;
+        if (!this.outOfTime() && (pos || !lastFull || undone || now - Date.parse(lastFull) >= WEEK_MS)) {
           if (await this.walk(company, pos || start, posKey, filter, counts)) {
             await store.setCursor(posKey, "");
             await store.setCursor(doneKey, new Date(now).toISOString());

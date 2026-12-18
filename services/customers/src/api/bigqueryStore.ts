@@ -1,10 +1,16 @@
 import { BigQuery, type TableField } from "@google-cloud/bigquery";
 import {
+  type AidCandidate,
+  type AidRule,
   CRM_SEARCH_LIMIT,
+  type CrmAidRow,
+  type CrmNote,
+  type CrmRemovalRow,
   type CrmActivityRow,
   type CrmHouseholdDetail,
   type CrmPersonDetail,
   type CrmSearchPerson,
+  type NoteTargetKind,
   PREVIEW_PAGE_SIZE,
   type PreviewHouseholdDetail,
   type PreviewLinkRow,
@@ -17,7 +23,19 @@ import {
 } from "@dash/shared";
 import { isRateLimit } from "../bigqueryStore.js";
 import type { ParsedSearch } from "../match/search.js";
-import { shapeMember, type AccessLogEntry, type AdminStore, type CrmStore, type ListOptions, type PreviewStore } from "./store.js";
+import {
+  CARD_PATTERN,
+  shapeMember,
+  SSN_PATTERN,
+  type AccessLogEntry,
+  type AdminStore,
+  type CrmStore,
+  type ListOptions,
+  type NoteTarget,
+  type PreviewStore,
+  type RemovalInfo,
+  type RemovalWrite,
+} from "./store.js";
 
 type Row = Record<string, unknown>;
 type Params = Record<string, string | number | boolean | string[]>;
@@ -26,6 +44,8 @@ const TYPES: Record<string, string | string[]> = {
   id: "STRING", page_limit: "INT64", page_offset: "INT64", reason: "STRING",
   key_value: "STRING", first_names: ["STRING"], first_prefix: "STRING", last_name: "STRING", last_prefix: "BOOL",
 };
+/** customers_admin, where removals live (the API reads them to hide removed people at once). */
+const ADMIN_DATASET = "customers_admin";
 
 const str = (v: unknown) => (typeof v === "string" ? v : v == null ? null : String(v));
 const num = (v: unknown) => (typeof v === "number" ? v : v == null ? 0 : Number(v));
@@ -269,6 +289,23 @@ const householdRef = (v: unknown) => {
  * SQL for each kind of search is fixed, never built from the search text.
  */
 export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmStore {
+  private removalsReady = false;
+  /**
+   * "AND <col> NOT IN (removed people)": people an admin removed, hidden at
+   * once (the build leaves them out next hour). Empty until removals has its
+   * person_id column (the API's ensureTables adds it).
+   */
+  async notRemoved(col: string) {
+    if (!this.removalsReady) {
+      const t = this.bq.dataset(ADMIN_DATASET).table("removals");
+      if (!(await t.exists())[0]) return "";
+      const [meta] = await t.getMetadata();
+      if (!(meta.schema?.fields ?? []).some((f: TableField) => f.name === "person_id")) return "";
+      this.removalsReady = true;
+    }
+    return `AND ${col} NOT IN (SELECT person_id FROM \`${ADMIN_DATASET}.removals\` WHERE kind = 'person' AND person_id IS NOT NULL)`;
+  }
+
   /** The person ids a search hits, as a CTE body, and its parameters. */
   hitsSql(s: ParsedSearch): { sql: string; params: Params } {
     const keys = this.t("search_keys");
@@ -298,6 +335,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
   async search(s: ParsedSearch, limit = CRM_SEARCH_LIMIT) {
     if (!(await this.has("search_keys", "people", "households", "household_members"))) return { total: 0, people: [] };
     const hits = this.hitsSql(s);
+    const hidden = await this.notRemoved("p.person_id");
     const out = await this.query(
       `WITH hits AS (${hits.sql}),
        hh AS (
@@ -309,6 +347,7 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
        f AS (
          SELECT p.person_id, p.kind, p.first_name, p.last_name, p.birth_year, p.city, p.state, p.zip, p.sources, hh.households
          FROM ${this.t("people")} p JOIN hits USING (person_id) LEFT JOIN hh USING (person_id)
+         WHERE TRUE ${hidden}
        )
        SELECT (SELECT COUNT(*) FROM f) AS total,
          ARRAY(SELECT AS STRUCT * FROM f ORDER BY last_name, first_name, person_id LIMIT @page_limit) AS page_rows`,
@@ -327,10 +366,11 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
 
   async personPage(id: string): Promise<CrmPersonDetail | null> {
     if (!(await this.has("people", "households", "household_members"))) return null;
+    const hidden = await this.notRemoved("person_id");
     const [people, households, activity] = await Promise.all([
       this.query(
         `SELECT person_id, kind, first_name, last_name, emails, phones, address_line1, address_line2, city, state, zip, birth_year, email_consent, sources
-         FROM ${this.t("people")} WHERE person_id = @id`,
+         FROM ${this.t("people")} WHERE person_id = @id ${hidden}`,
         { id },
       ),
       this.query(
@@ -358,12 +398,13 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
 
   async householdPage(id: string): Promise<CrmHouseholdDetail | null> {
     if (!(await this.has("people", "households", "household_members"))) return null;
+    const hidden = await this.notRemoved("m.person_id");
     const [households, members, activity] = await Promise.all([
       this.query(`SELECT household_id, label, address_line1, address_line2, city, state, zip, member_count, camper_count, guardian_count FROM ${this.t("households")} WHERE household_id = @id`, { id }),
       this.query(
         `SELECT m.person_id, m.role, p.kind, p.first_name, p.last_name, p.birth_year, p.emails, p.phones, p.sources
          FROM ${this.t("household_members")} m JOIN ${this.t("people")} p USING (person_id)
-         WHERE m.household_id = @id
+         WHERE m.household_id = @id ${hidden}
          ORDER BY CASE m.role WHEN 'guardian' THEN 0 WHEN 'camper' THEN 1 ELSE 2 END, p.last_name, p.first_name, m.person_id`,
         { id },
       ),
@@ -393,16 +434,97 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
       activity: activity.map(activityRow),
     };
   }
+
+  async noteRecords(kind: NoteTargetKind, id: string): Promise<string[] | null> {
+    if (!(await this.has("people", "households", "source_records"))) return null;
+    if (kind === "person") {
+      const hidden = await this.notRemoved("person_id");
+      const [p, r] = await Promise.all([
+        this.query(`SELECT person_id FROM ${this.t("people")} WHERE person_id = @id ${hidden}`, { id }),
+        this.query(`SELECT CONCAT(source, ':', source_id) AS record FROM ${this.t("source_records")} WHERE person_id = @id ORDER BY record`, { id }),
+      ]);
+      return p.length ? r.map((x) => String(x.record)) : null;
+    }
+    const [h, r] = await Promise.all([
+      this.query(`SELECT household_id FROM ${this.t("households")} WHERE household_id = @id`, { id }),
+      this.query(
+        `SELECT CONCAT(source, ':', source_id) AS record FROM ${this.t("source_records")}
+         WHERE ARRAY_LENGTH(household_ids) = 1 AND household_ids[OFFSET(0)] = @id ORDER BY record`,
+        { id },
+      ),
+    ]);
+    return h.length ? r.map((x) => String(x.record)) : null;
+  }
+
+  async removalInfo(id: string): Promise<RemovalInfo | null> {
+    if (!(await this.has("people", "source_records", "search_keys"))) return null;
+    const hidden = await this.notRemoved("person_id");
+    const [p, r, k] = await Promise.all([
+      this.query(`SELECT person_id, sources FROM ${this.t("people")} WHERE person_id = @id ${hidden}`, { id }),
+      this.query(`SELECT CONCAT(source, ':', source_id) AS record FROM ${this.t("source_records")} WHERE person_id = @id ORDER BY record`, { id }),
+      this.query(
+        `WITH mine AS (SELECT DISTINCT kind, value FROM ${this.t("search_keys")} WHERE person_id = @id AND kind IN ('email', 'phone'))
+         SELECT m.kind, m.value, COUNT(DISTINCT IF(s.person_id != @id, s.person_id, NULL)) AS others
+         FROM mine m JOIN ${this.t("search_keys")} s ON s.kind = m.kind AND s.value = m.value
+         GROUP BY m.kind, m.value ORDER BY m.kind, m.value`,
+        { id },
+      ),
+    ]);
+    if (!p[0]) return null;
+    const keys = (kind: string) => k.filter((x) => x.kind === kind).map((x) => ({ value: String(x.value), others: num(x.others) }));
+    return { personId: id, sources: arr(p[0].sources), records: r.map((x) => String(x.record)), emails: keys("email"), phones: keys("phone") };
+  }
+
+  async householdAid(id: string): Promise<CrmAidRow[]> {
+    if (!(await this.has("household_aid"))) return [];
+    const rows = await this.query(`SELECT season, aid, amount_cents, lines FROM ${this.t("household_aid")} WHERE household_id = @id ORDER BY season DESC`, { id });
+    return rows.map((r) => ({ season: num(r.season), aid: r.aid === true, amount: num(r.amount_cents) / 100, lines: num(r.lines) }));
+  }
+
+  async aidCandidates(): Promise<{ builtAt: string | null; candidates: AidCandidate[] }> {
+    if (!(await this.has("aid_candidates"))) return { builtAt: null, candidates: [] };
+    const rows = await this.query(
+      `SELECT kind, value, lines, total_cents, ${TS("built_at")} AS built_at FROM ${this.t("aid_candidates")}
+       ORDER BY kind, total_cents DESC, value LIMIT 2000`,
+    );
+    return {
+      builtAt: str(rows[0]?.built_at),
+      candidates: rows.map((r) => ({ kind: r.kind === "item" ? "item" : "category", value: String(r.value), lines: num(r.lines), total: num(r.total_cents) / 100 })),
+    };
+  }
 }
 
-const F = (name: string, type: string, mode?: "REQUIRED"): TableField => ({ name, type, ...(mode ? { mode } : {}) });
+const F = (name: string, type: string, mode?: "REQUIRED" | "REPEATED"): TableField => ({ name, type, ...(mode ? { mode } : {}) });
 export const ADMIN_SCHEMAS: Record<string, TableField[]> = {
   access_log: [F("opened_at", "TIMESTAMP", "REQUIRED"), F("email", "STRING"), F("action", "STRING"), F("target_id", "STRING"), F("row_count", "INT64")],
-  // Read by the ingest and the build (column `hash`); written by Remove in PR 8.
-  removals: [F("hash", "STRING", "REQUIRED"), F("kind", "STRING"), F("removal_id", "STRING"), F("removed_by", "STRING"), F("removed_at", "TIMESTAMP")],
+  // Read by the ingest and the build (column `hash`); written by Remove (PR 8).
+  // reason, sources and person_id are set on the removal's "person" row only.
+  removals: [
+    F("hash", "STRING", "REQUIRED"), F("kind", "STRING"), F("removal_id", "STRING"), F("removed_by", "STRING"), F("removed_at", "TIMESTAMP"),
+    F("reason", "STRING"), F("sources", "STRING", "REPEATED"), F("person_id", "STRING"),
+  ],
+  // An undo: ingestion reads the latest, and reads the sources again in full.
+  removal_undos: [F("removal_id", "STRING"), F("undone_by", "STRING"), F("undone_at", "TIMESTAMP")],
+  // Notes (PR 8). source_ids: the records the note follows (people's ids can change).
+  notes: [
+    F("note_id", "STRING", "REQUIRED"), F("target_kind", "STRING"), F("target_id", "STRING"), F("source_ids", "STRING", "REPEATED"), F("body", "STRING"),
+    F("created_by", "STRING"), F("created_at", "TIMESTAMP"), F("edited_by", "STRING"), F("edited_at", "TIMESTAMP"),
+  ],
+  // Earlier text of edited notes: daily partitions that BigQuery deletes after 30 days.
+  note_versions: [F("note_id", "STRING", "REQUIRED"), F("body", "STRING"), F("written_by", "STRING"), F("written_at", "TIMESTAMP"), F("replaced_at", "TIMESTAMP", "REQUIRED"), F("replaced_by", "STRING")],
+  // Which credit categories and line items count as aid (Settings → Financial aid).
+  aid_rules: [F("kind", "STRING", "REQUIRED"), F("value", "STRING", "REQUIRED"), F("set_by", "STRING"), F("set_at", "TIMESTAMP")],
 };
 /** The access log is kept a year (CUSTOMER_DATABASE.md 3.5): daily partitions that expire. */
 const ACCESS_LOG_DAYS = 366;
+/** Earlier note text is kept 30 days (3.3). */
+const NOTE_VERSION_DAYS = 30;
+const PARTITIONS: Record<string, { field: string; days: number }> = {
+  access_log: { field: "opened_at", days: ACCESS_LOG_DAYS },
+  note_versions: { field: "replaced_at", days: NOTE_VERSION_DAYS },
+};
+
+type ParamType = string | string[];
 
 /**
  * customers_admin, as the customers-api account. Log rows are written by a
@@ -427,19 +549,43 @@ export class BigQueryAdminStore implements AdminStore {
   ensureTables() {
     this.ensured ??= (async () => {
       for (const [n, fields] of Object.entries(ADMIN_SCHEMAS)) {
-        if (this.prefix && n !== "access_log") continue;
         const t = this.bq.dataset(this.dataset).table(this.name(n));
-        if ((await t.exists())[0]) continue;
-        await t.create({
-          schema: { fields },
-          ...(n === "access_log" ? { timePartitioning: { type: "DAY", field: "opened_at", expirationMs: String(ACCESS_LOG_DAYS * 86_400_000) } } : {}),
-        });
+        const part = PARTITIONS[n];
+        if (!(await t.exists())[0]) {
+          await t.create({
+            schema: { fields },
+            ...(part ? { timePartitioning: { type: "DAY", field: part.field, expirationMs: String(part.days * 86_400_000) } } : {}),
+          });
+          continue;
+        }
+        // Tables made before a column was added get it (new columns are nullable or repeated).
+        const [meta] = await t.getMetadata();
+        const have = new Set<string>((meta.schema?.fields ?? []).map((f: TableField) => f.name));
+        const add = fields.filter((f) => !have.has(f.name!));
+        if (add.length) await t.setMetadata({ schema: { fields: [...(meta.schema?.fields ?? []), ...add] } });
       }
     })().catch((err) => {
       this.ensured = null;
       throw err;
     });
     return this.ensured;
+  }
+
+  private t(n: string) {
+    return `\`${this.dataset}.${this.name(n)}\``;
+  }
+  private async q(sql: string, params: Record<string, unknown> = {}, types: Record<string, ParamType> = {}) {
+    await this.ensureTables();
+    const [rows] = await this.bq.query({ query: sql, params, types, location: this.location });
+    return rows as Row[];
+  }
+  /** A DML statement; returns how many rows it changed. */
+  private async dml(sql: string, params: Record<string, unknown> = {}, types: Record<string, ParamType> = {}) {
+    await this.ensureTables();
+    const [job] = await this.bq.createQueryJob({ query: sql, params, types, location: this.location });
+    await job.getQueryResults();
+    const [meta] = await job.getMetadata();
+    return num(meta.statistics?.query?.numDmlAffectedRows);
   }
 
   async logAccess(e: AccessLogEntry) {
@@ -472,10 +618,130 @@ export class BigQueryAdminStore implements AdminStore {
     return num((rows as Row[])[0]?.n);
   }
 
-  /** Self-check only: drop the scratch table. */
+  // ---- Notes ----
+  private noteMatch() {
+    return `target_kind = @note_kind AND (target_id = @id OR EXISTS (SELECT 1 FROM UNNEST(source_ids) s WHERE s IN UNNEST(@records)))`;
+  }
+  private static readonly TARGET_TYPES = { note_kind: "STRING", id: "STRING", records: ["STRING"] };
+
+  async listNotes(t: NoteTarget): Promise<CrmNote[]> {
+    const rows = await this.q(
+      `WITH n AS (SELECT * FROM ${this.t("notes")} WHERE ${this.noteMatch()}),
+       v AS (
+         SELECT note_id, ARRAY_AGG(STRUCT(body, written_by, ${TS("written_at")} AS written_at, ${TS("replaced_at")} AS replaced_at) ORDER BY replaced_at DESC) AS versions
+         FROM ${this.t("note_versions")} WHERE note_id IN (SELECT note_id FROM n) GROUP BY note_id
+       )
+       SELECT n.note_id, n.target_kind, n.target_id, n.body, n.created_by, ${TS("n.created_at")} AS created_at, n.edited_by, ${TS("n.edited_at")} AS edited_at, v.versions
+       FROM n LEFT JOIN v USING (note_id) ORDER BY n.created_at DESC LIMIT 500`,
+      { note_kind: t.kind, id: t.id, records: t.records },
+      BigQueryAdminStore.TARGET_TYPES,
+    );
+    return rows.map((r) => ({
+      noteId: String(r.note_id), targetKind: r.target_kind === "household" ? "household" : "person", targetId: String(r.target_id ?? ""), body: String(r.body ?? ""),
+      createdBy: str(r.created_by), createdAt: str(r.created_at), editedBy: str(r.edited_by), editedAt: str(r.edited_at),
+      versions: (Array.isArray(r.versions) ? (r.versions as Row[]) : []).map((v) => ({ body: String(v.body ?? ""), writtenBy: str(v.written_by), writtenAt: str(v.written_at), replacedAt: String(v.replaced_at ?? "") })),
+    }));
+  }
+
+  async addNote(t: NoteTarget, noteId: string, body: string, by: string) {
+    await this.dml(
+      `INSERT INTO ${this.t("notes")} (note_id, target_kind, target_id, source_ids, body, created_by, created_at)
+       VALUES (@note_id, @note_kind, @id, @records, @body, @by, CURRENT_TIMESTAMP())`,
+      { note_id: noteId, note_kind: t.kind, id: t.id, records: t.records, body, by },
+      { ...BigQueryAdminStore.TARGET_TYPES, note_id: "STRING", body: "STRING", by: "STRING" },
+    );
+  }
+
+  async editNote(noteId: string, body: string, by: string) {
+    const types = { note_id: "STRING", body: "STRING", by: "STRING" };
+    const moved = await this.dml(
+      `INSERT INTO ${this.t("note_versions")} (note_id, body, written_by, written_at, replaced_at, replaced_by)
+       SELECT note_id, body, COALESCE(edited_by, created_by), COALESCE(edited_at, created_at), CURRENT_TIMESTAMP(), @by FROM ${this.t("notes")} WHERE note_id = @note_id`,
+      { note_id: noteId, by },
+      { note_id: "STRING", by: "STRING" },
+    );
+    if (moved === 0) return false;
+    return (await this.dml(`UPDATE ${this.t("notes")} SET body = @body, edited_by = @by, edited_at = CURRENT_TIMESTAMP() WHERE note_id = @note_id`, { note_id: noteId, body, by }, types)) > 0;
+  }
+
+  async deleteNote(noteId: string) {
+    await this.dml(`DELETE FROM ${this.t("note_versions")} WHERE note_id = @note_id`, { note_id: noteId }, { note_id: "STRING" });
+    return (await this.dml(`DELETE FROM ${this.t("notes")} WHERE note_id = @note_id`, { note_id: noteId }, { note_id: "STRING" })) > 0;
+  }
+
+  async deleteNotesFor(t: NoteTarget) {
+    const ids = (await this.q(`SELECT note_id FROM ${this.t("notes")} WHERE ${this.noteMatch()}`, { note_kind: t.kind, id: t.id, records: t.records }, BigQueryAdminStore.TARGET_TYPES)).map((r) => String(r.note_id));
+    if (!ids.length) return 0;
+    await this.dml(`DELETE FROM ${this.t("note_versions")} WHERE note_id IN UNNEST(@note_ids)`, { note_ids: ids }, { note_ids: ["STRING"] });
+    return this.dml(`DELETE FROM ${this.t("notes")} WHERE note_id IN UNNEST(@note_ids)`, { note_ids: ids }, { note_ids: ["STRING"] });
+  }
+
+  async countSensitiveNotes() {
+    const looks = (col: string) => `COUNTIF(REGEXP_CONTAINS(${col}, r'${CARD_PATTERN}') OR REGEXP_CONTAINS(${col}, r'${SSN_PATTERN}'))`;
+    const rows = await this.q(`SELECT (SELECT ${looks("body")} FROM ${this.t("notes")}) + (SELECT ${looks("body")} FROM ${this.t("note_versions")}) AS n`);
+    return num(rows[0]?.n);
+  }
+
+  // ---- Removals ----
+  async addRemoval(r: RemovalWrite) {
+    await this.dml(
+      `INSERT INTO ${this.t("removals")} (\`hash\`, kind, removal_id, removed_by, removed_at, reason, sources, person_id)
+       SELECT h, k, @removal_id, @by, CURRENT_TIMESTAMP(), IF(k = 'person', @reason, NULL), IF(k = 'person', @sources, ARRAY<STRING>[]), IF(k = 'person', @person_id, NULL)
+       FROM UNNEST(@hashes) h WITH OFFSET o JOIN UNNEST(@kinds) k WITH OFFSET o2 ON o = o2`,
+      { removal_id: r.removalId, by: r.by, reason: r.reason, sources: r.sources, person_id: r.personId, hashes: r.rows.map((x) => x.hash), kinds: r.rows.map((x) => x.kind) },
+      { removal_id: "STRING", by: "STRING", reason: "STRING", sources: ["STRING"], person_id: "STRING", hashes: ["STRING"], kinds: ["STRING"] },
+    );
+  }
+
+  async listRemovals(): Promise<CrmRemovalRow[]> {
+    const rows = await this.q(
+      `SELECT removal_id, ${TS("MIN(removed_at)")} AS removed_at, ANY_VALUE(removed_by) AS removed_by, MAX(reason) AS reason,
+         ARRAY_CONCAT_AGG(sources) AS sources, COUNTIF(kind != 'person') AS identifiers
+       FROM ${this.t("removals")} WHERE removal_id IS NOT NULL
+       GROUP BY removal_id ORDER BY MIN(removed_at) DESC LIMIT 500`,
+    );
+    return rows.map((r) => ({ removalId: String(r.removal_id), removedAt: str(r.removed_at), removedBy: str(r.removed_by), reason: str(r.reason), sources: arr(r.sources), identifiers: num(r.identifiers) }));
+  }
+
+  async undoRemoval(removalId: string, by: string) {
+    const n = await this.dml(`DELETE FROM ${this.t("removals")} WHERE removal_id = @removal_id`, { removal_id: removalId }, { removal_id: "STRING" });
+    if (n === 0) return false;
+    await this.dml(
+      `INSERT INTO ${this.t("removal_undos")} (removal_id, undone_by, undone_at) VALUES (@removal_id, @by, CURRENT_TIMESTAMP())`,
+      { removal_id: removalId, by },
+      { removal_id: "STRING", by: "STRING" },
+    );
+    return true;
+  }
+
+  async removedPersonIds() {
+    const rows = await this.q(`SELECT DISTINCT person_id FROM ${this.t("removals")} WHERE kind = 'person' AND person_id IS NOT NULL`);
+    return rows.map((r) => String(r.person_id));
+  }
+
+  // ---- Aid rules ----
+  async getAidRules(): Promise<AidRule[]> {
+    const rows = await this.q(`SELECT kind, value FROM ${this.t("aid_rules")} WHERE kind IN ('category', 'item') ORDER BY kind, value`);
+    return rows.map((r) => ({ kind: r.kind === "item" ? "item" : "category", value: String(r.value) }));
+  }
+
+  async setAidRules(rules: AidRule[], by: string) {
+    await this.dml(`DELETE FROM ${this.t("aid_rules")} WHERE TRUE`);
+    if (!rules.length) return;
+    await this.dml(
+      `INSERT INTO ${this.t("aid_rules")} (kind, value, set_by, set_at)
+       SELECT k, v, @by, CURRENT_TIMESTAMP() FROM UNNEST(@kinds) k WITH OFFSET o JOIN UNNEST(@vals) v WITH OFFSET o2 ON o = o2`,
+      { by, kinds: rules.map((r) => r.kind), vals: rules.map((r) => r.value) },
+      { by: "STRING", kinds: ["STRING"], vals: ["STRING"] },
+    );
+  }
+
+  /** Self-check only: drop the scratch tables. */
   async dropScratch() {
     if (!this.prefix) throw new Error("only scratch tables can be dropped");
-    const t = this.bq.dataset(this.dataset).table(this.name("access_log"));
-    if ((await t.exists())[0]) await t.delete();
+    for (const n of Object.keys(ADMIN_SCHEMAS)) {
+      const t = this.bq.dataset(this.dataset).table(this.name(n));
+      if ((await t.exists())[0]) await t.delete();
+    }
   }
 }

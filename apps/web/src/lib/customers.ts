@@ -1,6 +1,15 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
+  AidRule,
+  AidSettingsResponse,
+  CrmAidResponse,
   CrmHouseholdDetail,
+  CrmNotesResponse,
+  CrmRemovalsResponse,
+  CrmRemoveResponse,
+  CustomerAccessLevel,
+  NoteTargetKind,
+  RemovalReason,
   CrmPersonDetail,
   CrmSearchResponse,
   CustomerAccessList,
@@ -93,5 +102,71 @@ export function useSaveCustomerAccess() {
   return useMutation({
     mutationFn: async (body: CustomerAccessList) => call<CustomerAccessResponse>(`${BASE}/access`, await getToken(), { method: "PUT", body }),
     onSuccess: () => Promise.all([qc.invalidateQueries({ queryKey: ["customers", "access"] }), qc.invalidateQueries({ queryKey: ["customers", "me"] })]),
+  });
+}
+
+// ---- Notes, financial aid, removal (PR 8) ----
+
+/** Notes and financial aid need the sensitive level; admins have it. */
+export const canSeeSensitive = (level: CustomerAccessLevel | null | undefined) => level === "sensitive" || level === "admin";
+
+/** Fetched only for sensitive people and admins; the API refuses everyone else. Opening them is logged. */
+export function useCrmNotes(kind: NoteTargetKind, id: string | undefined, ready: boolean) {
+  return useCustomersApi<CrmNotesResponse>(ready && !!id, ["notes", kind, id], `/notes/${kind}/${encodeURIComponent(id ?? "")}`);
+}
+
+function useNotesMutation<T>(fn: (token: string | null, arg: T) => Promise<unknown>) {
+  const { getToken } = useAuth();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (arg: T) => fn(await getToken(), arg),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["customers", "notes"] }),
+  });
+}
+
+export function useAddNote(kind: NoteTargetKind, id: string) {
+  return useNotesMutation<string>((token, body) => call(`${BASE}/notes/${kind}/${encodeURIComponent(id)}`, token, { method: "POST", body: { body } }));
+}
+export function useEditNote() {
+  return useNotesMutation<{ noteId: string; body: string }>((token, a) => call(`${BASE}/notes/${encodeURIComponent(a.noteId)}`, token, { method: "PUT", body: { body: a.body } }));
+}
+export function useDeleteNote() {
+  return useNotesMutation<string>((token, noteId) => call(`${BASE}/notes/${encodeURIComponent(noteId)}`, token, { method: "DELETE" }));
+}
+
+export function useHouseholdAid(id: string | undefined, ready: boolean) {
+  return useCustomersApi<CrmAidResponse>(ready && !!id, ["aid", id], `/household/${encodeURIComponent(id ?? "")}/aid`);
+}
+
+export function useAidSettings() {
+  return useCustomersApi<AidSettingsResponse>(true, ["aid-settings"], "/settings/aid");
+}
+
+export function useSaveAidRules() {
+  const { getToken } = useAuth();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (rules: AidRule[]) => call<{ rules: AidRule[] }>(`${BASE}/settings/aid`, await getToken(), { method: "PUT", body: { rules } }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["customers", "aid-settings"] }),
+  });
+}
+
+export function useRemovePerson(id: string) {
+  const { getToken } = useAuth();
+  return useMutation({
+    mutationFn: async (reason: RemovalReason) => call<CrmRemoveResponse>(`${BASE}/person/${encodeURIComponent(id)}/remove`, await getToken(), { method: "POST", body: { reason } }),
+  });
+}
+
+export function useRemovals() {
+  return useCustomersApi<CrmRemovalsResponse>(true, ["removals"], "/removals");
+}
+
+export function useUndoRemoval() {
+  const { getToken } = useAuth();
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (removalId: string) => call<{ removalId: string }>(`${BASE}/removals/${encodeURIComponent(removalId)}/undo`, await getToken(), { method: "POST", body: {} }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["customers"] }),
   });
 }

@@ -8,6 +8,7 @@ import { CrmLayout } from "./components/CrmLayout";
 import { ChooseMode } from "./pages/ChooseMode";
 import { AccessPage, AdminOnlyCrm, CustomersHome, HouseholdPage, PersonPage, PreviewListPage } from "./pages/Customers";
 import { CrmHouseholdPage, CrmPersonPage, SearchPage } from "./pages/Crm";
+import { AidSettingsPage, RemovalsPage } from "./pages/CrmSensitive";
 import { useCustomersMe } from "./lib/customers";
 import { takeJustSignedIn } from "./lib/mode";
 import { useEffect } from "react";
@@ -85,6 +86,9 @@ function Gate() {
         <Route path="preview/household/:id" element={<AdminOnlyCrm><HouseholdPage /></AdminOnlyCrm>} />
         <Route path="preview/:view" element={<AdminOnlyCrm><PreviewListPage /></AdminOnlyCrm>} />
         <Route path="access" element={<AdminOnlyCrm><AccessPage /></AdminOnlyCrm>} />
+        <Route path="access/removals" element={<AdminOnlyCrm><RemovalsPage /></AdminOnlyCrm>} />
+        <Route path="settings" element={<Navigate to="/crm/settings/aid" replace />} />
+        <Route path="settings/aid" element={<AdminOnlyCrm><AidSettingsPage /></AdminOnlyCrm>} />
         <Route path="*" element={<Navigate to="/crm" replace />} />
       </Route>
     </Routes>
