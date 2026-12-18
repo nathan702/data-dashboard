@@ -1,6 +1,6 @@
 import type { Logger } from "../log.js";
 import type { ParsedSearch, SearchKey } from "../match/search.js";
-import { loadSnapshot, type SnapshotSource } from "./snapshot.js";
+import { collectGarbage, loadSnapshot, type SnapshotSource } from "./snapshot.js";
 import { MemoryCrmStore, type AdminStore, type CrmStore } from "./store.js";
 
 /**
@@ -66,6 +66,7 @@ export async function checkSnapshot(
   ids: { personId: string | null; householdId: string | null },
   log: Logger,
 ): Promise<boolean> {
+  collectGarbage();
   const heapBefore = process.memoryUsage().heapUsed;
   const started = Date.now();
   const data = await loadSnapshot(deps.source);
@@ -76,7 +77,7 @@ export async function checkSnapshot(
   const removed = new Set(await deps.admin.removedPersonIds());
   const mem = new MemoryCrmStore(data.build, data.activity, data.aid, () => removed, data.builtAt, data.details);
   const loadMs = Date.now() - started;
-  global.gc?.();
+  collectGarbage();
   log.info("api selfcheck memory copy", { loadMs, heapMb: Math.round((process.memoryUsage().heapUsed - heapBefore) / 1e6), ...data.rows });
 
   let ok = true;

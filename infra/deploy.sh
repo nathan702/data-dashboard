@@ -163,8 +163,10 @@ echo "==> Customer database: API (Cloud Run service customers-api; docs/CUSTOMER
 # the real access log (action selfcheck_stream, no person), and (PR 7e) the
 # memory copy loaded from the real tables and compared with BigQuery.
 #
-# PR 7e: customers-api keeps the CRM tables in memory (about 2 GiB), so it
-# runs one instance (writes update that one copy). Cloud Scheduler's
+# PR 7e: customers-api keeps the CRM tables in memory, so it runs one
+# instance (writes update that one copy). PR 7f: 4 GiB, so the old copy keeps
+# answering while the hourly reload builds the new one (a copy is about
+# 0.6-0.9 GB of heap; two at once, plus the rows being read, didn't fit in 2). Cloud Scheduler's
 # customers-warm job calls /customers-api/internal/warm every 10 minutes in
 # working hours (CUSTOMERS_WARM_HOURS / _DAYS in infra/config.sh), which keeps
 # the instance alive and the copy current; only a Google-signed token for the
@@ -176,14 +178,14 @@ CUST_API_OK=1
 if gcloud iam service-accounts describe "$CUST_API_SA" >/dev/null 2>&1; then
   # Cloud Run's deterministic URL, known before the first deploy: the warm-up token's audience.
   CUST_API_URL="https://customers-api-$PROJECT_NUMBER.$REGION.run.app"
-  CUST_API_ENV="GCP_PROJECT_ID=$PROJECT_ID,BQ_LOCATION=$BQ_LOCATION,ALLOWED_DOMAINS=$WORKSPACE_DOMAIN,NODE_OPTIONS=--max-old-space-size=1700"
+  CUST_API_ENV="GCP_PROJECT_ID=$PROJECT_ID,BQ_LOCATION=$BQ_LOCATION,ALLOWED_DOMAINS=$WORKSPACE_DOMAIN,NODE_OPTIONS=--max-old-space-size=3400"
   gcloud run deploy customers-api --image="$REPO/customers:$TAG" --region="$REGION" \
     --service-account="$CUST_API_SA" --allow-unauthenticated \
-    --min-instances=0 --max-instances=1 --memory=2Gi --cpu=1 \
+    --min-instances=0 --max-instances=1 --memory=4Gi --cpu=1 \
     --command=node --args=services/customers/dist/server.js \
     --set-env-vars="$CUST_API_ENV,WARM_AUDIENCE=$CUST_API_URL,WARM_CALLER=$SCHED_SA"
   gcloud run jobs deploy customers-api-check --image="$REPO/customers:$TAG" --region="$REGION" \
-    --service-account="$CUST_API_SA" --task-timeout=600 --max-retries=0 --memory=2Gi --cpu=1 \
+    --service-account="$CUST_API_SA" --task-timeout=600 --max-retries=0 --memory=4Gi --cpu=1 \
     --command=node --args=services/customers/dist/job.js,api-selfcheck --set-env-vars="$CUST_API_ENV"
   gcloud run jobs execute customers-api-check --region="$REGION" --wait >/dev/null 2>&1 || CUST_API_OK=0
   if gcloud scheduler jobs describe customers-warm --location="$REGION" >/dev/null 2>&1; then SCHED_CMD=update; else SCHED_CMD=create; fi

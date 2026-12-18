@@ -1,3 +1,5 @@
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import type { BigQuery } from "@google-cloud/bigquery";
 import type { Logger } from "../log.js";
 import type { ActivityResult } from "../match/activity.js";
@@ -219,8 +221,23 @@ export async function loadSnapshot(source: SnapshotSource): Promise<SnapshotData
   };
 }
 
-/** Heap in use above which the old copy is dropped before a reload (the service has about 1.7 GB of heap). */
-export const RELOAD_HEAP_MB = 700;
+/**
+ * A full garbage collection, to measure the copy's real size after a load
+ * (the rows it was read from are garbage by then). Node hides gc() unless
+ * started with --expose-gc; this turns it on without that flag.
+ */
+let gcFn: (() => void) | null | undefined;
+export function collectGarbage() {
+  if (gcFn === undefined) {
+    try {
+      setFlagsFromString("--expose_gc");
+      gcFn = runInNewContext("gc") as () => void;
+    } catch {
+      gcFn = null;
+    }
+  }
+  gcFn?.();
+}
 
 export interface WarmResult {
   /** loaded: a new copy swapped in; current: already up to date; unbuilt: no tables yet; failed: kept answering from BigQuery. */
@@ -245,8 +262,15 @@ export class LiveCrmStore implements CrmStore {
     private readonly source: SnapshotSource,
     private readonly admin: Pick<AdminStore, "removedPersonIds">,
     private readonly log: Logger,
-    /** A request this long after the last check starts one in the background (outside the scheduler's hours). */
-    private readonly recheckMs = 10 * 60_000,
+    /**
+     * PR 7f: reloads normally come only from the scheduler's warm-up call,
+     * which waits for them and so has the processor (Cloud Run nearly stops it
+     * between requests). A request starts one in the background only when
+     * there's no copy (a minute after the last try) or the copy hasn't been
+     * checked for an hour (outside the scheduler's hours).
+     */
+    private readonly retryMs = 60_000,
+    private readonly staleMs = 60 * 60_000,
     private readonly now: () => number = Date.now,
   ) {}
 
@@ -279,11 +303,7 @@ export class LiveCrmStore implements CrmStore {
       const version = await this.source.version();
       if (!version) return { state: "unbuilt", ms: Date.now() - started, heapMb: heapMb() };
       if (this.copy?.version === version) return { state: "current", ms: Date.now() - started, heapMb: heapMb() };
-      // Two whole copies at once may not fit: past RELOAD_HEAP_MB, BigQuery answers while the new one loads.
-      if (this.copy && heapMb() > RELOAD_HEAP_MB) {
-        this.copy = null;
-        this.log.info("crm copy", { status: "released_for_reload", heapMb: heapMb() });
-      }
+      // The old copy keeps answering while the new one loads (4 GiB holds both).
       const data = await loadSnapshot(this.source);
       if (!data) return { state: "unbuilt", ms: Date.now() - started, heapMb: heapMb() };
       // A build that finished while loading leaves a mix: keep answering as before and load again next time.
@@ -293,7 +313,10 @@ export class LiveCrmStore implements CrmStore {
       }
       const store = new MemoryCrmStore(data.build, data.activity, data.aid, () => this.removed, data.builtAt, data.details);
       this.copy = { store, version: data.version };
-      const out: WarmResult = { state: "loaded", ms: Date.now() - started, heapMb: heapMb(), rows: data.rows };
+      const ms = Date.now() - started;
+      // The old copy and the rows read are garbage now: measure what's really kept.
+      collectGarbage();
+      const out: WarmResult = { state: "loaded", ms, heapMb: heapMb(), rows: data.rows };
       this.log.info("crm copy", { status: out.state, ms: out.ms, heapMb: out.heapMb, ...data.rows });
       return out;
     } catch (err) {
@@ -303,7 +326,7 @@ export class LiveCrmStore implements CrmStore {
   }
 
   private get s(): CrmStore {
-    if (!this.warming && this.now() - this.checkedAt >= this.recheckMs) void this.warm();
+    if (!this.warming && this.now() - this.checkedAt >= (this.copy ? this.staleMs : this.retryMs)) void this.warm();
     return this.copy?.store ?? this.fallback;
   }
   search(s: ParsedSearch, limit?: number) {

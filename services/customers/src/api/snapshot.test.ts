@@ -175,7 +175,7 @@ describe("the memory copy (PR 7e)", () => {
       },
     });
     const source = new FakeSource(d.tables);
-    const live = new LiveCrmStore(fallback, source, admin, makeLogger(() => {}), 60_000, () => 0);
+    const live = new LiveCrmStore(fallback, source, admin, makeLogger(() => {}), 60_000, 3_600_000, () => 0);
     const pat = parseSearch(d.build.people.find((p) => p.lastName)!.lastName!);
     if (!pat.ok) throw new Error("search");
     // checkedAt starts at 0 and now() is 0: no background load from a request.
@@ -199,7 +199,7 @@ describe("the memory copy (PR 7e)", () => {
   it("keeps the old copy when the tables change while loading, and shares one load between callers", async () => {
     const d = await demo();
     const source = new FakeSource(d.tables);
-    const live = new LiveCrmStore(new MemoryCrmStore(d.build, null, null, () => new Set()), source, new MemoryAdminStore(), makeLogger(() => {}), 60_000, () => 0);
+    const live = new LiveCrmStore(new MemoryCrmStore(d.build, null, null, () => new Set()), source, new MemoryAdminStore(), makeLogger(() => {}), 60_000, 3_600_000, () => 0);
     const [a, b] = await Promise.all([live.warm(), live.warm()]);
     expect(a).toBe(b);
     expect(live.version).toBe("v1");
@@ -220,19 +220,50 @@ describe("the memory copy (PR 7e)", () => {
     expect((await new LiveCrmStore(live, source, new MemoryAdminStore(), makeLogger(() => {})).warm()).state).toBe("unbuilt");
   });
 
-  it("checks again in the background when a request comes long after the last check", async () => {
+  it("leaves reloads to the warm-up call: a request starts one only with no copy, or a copy an hour old (PR 7f)", async () => {
     const d = await demo();
     const source = new FakeSource(d.tables);
     let now = 0;
-    const live = new LiveCrmStore(new MemoryCrmStore(d.build, null, null, () => new Set()), source, new MemoryAdminStore(), makeLogger(() => {}), 60_000, () => now);
+    const live = new LiveCrmStore(new MemoryCrmStore(d.build, null, null, () => new Set()), source, new MemoryAdminStore(), makeLogger(() => {}), 60_000, 3_600_000, () => now);
+    source.version_ = null; // not built yet: a request tries, then waits a minute before trying again
+    await live.schoolSpellings();
     await live.warm();
-    source.version_ = "v2";
+    source.version_ = "v1";
     now = 30_000;
     await live.schoolSpellings();
-    expect(live.version).toBe("v1");
+    expect(live.ready).toBe(false);
     now = 61_000;
+    await live.schoolSpellings(); // no copy: a request starts the load
+    await live.warm();
+    expect(live.version).toBe("v1");
+
+    source.version_ = "v2"; // a build finished: requests within the hour don't reload
+    now = 61_000 + 30 * 60_000;
+    await live.schoolSpellings();
+    expect(live.version).toBe("v1");
+    now = 61_000 + 61 * 60_000;
     await live.schoolSpellings();
     await live.warm(); // joins the load the request started
+    expect(live.version).toBe("v2");
+  });
+
+  it("keeps answering from the old copy while a new one loads (PR 7f)", async () => {
+    const d = await demo();
+    const source = new FakeSource(d.tables);
+    const live = new LiveCrmStore(new MemoryCrmStore(d.build, null, null, () => new Set()), source, new MemoryAdminStore(), makeLogger(() => {}), 60_000, 3_600_000, () => 0);
+    await live.warm();
+    source.version_ = "v2";
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const read = source.read.bind(source);
+    source.read = async (t, c) => (await gate, read(t, c));
+    const loading = live.warm();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(live.ready).toBe(true);
+    expect(live.version).toBe("v1");
+    expect((await live.schoolSpellings()).length).toBeGreaterThan(0);
+    release();
+    expect((await loading).state).toBe("loaded");
     expect(live.version).toBe("v2");
   });
 });
