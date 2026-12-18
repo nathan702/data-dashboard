@@ -5,6 +5,7 @@ import { RemovalFilter } from "../removal.js";
 import { activityKeys, buildActivity } from "./activity.js";
 import { aidKeys, buildAid } from "./aid.js";
 import { buildMatches } from "./build.js";
+import { buildDetails } from "./details.js";
 import type { BuildStore } from "./store.js";
 
 const FINGERPRINT_KEY = "fingerprint";
@@ -50,6 +51,28 @@ export async function refreshAid(store: BuildStore, log: Logger, key: string, no
 }
 
 /**
+ * Full detail (details.ts, PR 7b): camp sessions, bookings, charges and
+ * credits and household facts for the people of the latest build, copied from
+ * the marts. Rewritten every run, like activity.
+ */
+export async function refreshDetails(store: BuildStore, log: Logger, key: string, now = () => new Date()): Promise<boolean> {
+  try {
+    const previous = await store.readPrevious();
+    if (previous.size === 0) {
+      log.info("details skipped", { status: "no_build" });
+      return true;
+    }
+    const res = buildDetails(previous, await store.readDetailMarts(), key);
+    await store.writeDetails(res, now().toISOString());
+    log.info("details refreshed", { status: "ok", schoolSpellings: res.schools.length, ...res.totals });
+    return true;
+  } catch (err) {
+    log.error("details failed", err);
+    return false;
+  }
+}
+
+/**
  * One matching build (the customers-build job, hourly at :25): skipped when no
  * source table and no setting changed since the last build; then the activity
  * from the marts, every run. Logs counts only.
@@ -58,7 +81,8 @@ export async function runBuild(store: BuildStore, log: Logger, key: string, now 
   const matched = await runMatching(store, log, key, now);
   const activity = await refreshActivity(store, log, key, now);
   const aid = await refreshAid(store, log, key, now);
-  return activity && aid && matched;
+  const details = await refreshDetails(store, log, key, now);
+  return activity && aid && details && matched;
 }
 
 async function runMatching(store: BuildStore, log: Logger, key: string, now: () => Date): Promise<boolean> {
@@ -170,6 +194,20 @@ export async function buildSelfCheck(real: BuildStore, scratch: BuildStore & { d
       return JSON.stringify(written) === JSON.stringify(expected);
     }],
     ["removals_readable", async () => Array.isArray(await real.readRemovalHashes())],
+    // Full detail (PR 7b): copied for the latest real build to scratch tables;
+    // their row counts (and the money total) must equal the marts' own for
+    // the same people, counted in SQL.
+    ["details_write_and_counts", async () => {
+      const res = buildDetails(realPrevious, await real.readDetailMarts(), key);
+      await scratch.writeDetails(res, new Date().toISOString());
+      const [written, expected] = await Promise.all([scratch.readDetailCounts(), scratch.martDetailCountsFor(activityKeys(realPrevious.keys(), key))]);
+      log.info("build selfcheck detail counts", {
+        sessions: written.sessions, sessionsExpected: expected.sessions, bookings: written.bookings, bookingsExpected: expected.bookings,
+        moneyLines: written.moneyLines, moneyLinesExpected: expected.moneyLines, moneyMatch: written.moneyCents === expected.moneyCents,
+        households: res.totals.households, householdsWithLocation: res.totals.householdsWithLocation, schoolSpellings: res.schools.length,
+      });
+      return JSON.stringify(written) === JSON.stringify(expected);
+    }],
     ["state_round_trip", async () => {
       const v = new Date().toISOString();
       await scratch.setState("selfcheck", v);

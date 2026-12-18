@@ -197,7 +197,7 @@ elif [ "$CUSTOMERS_OK" = 0 ]; then
   FAILED=1
 fi
 if [ "$BUILD_OK" = 1 ]; then
-  echo "   ok    customer database: matching build queries and loads run, activity and financial aid totals match the marts, removals applied (customers)"
+  echo "   ok    customer database: matching build queries and loads run, activity, financial aid and detail counts match the marts, removals applied (customers)"
 elif [ "$BUILD_OK" = 0 ]; then
   echo "   FAIL  customer database: matching build — Logs: Cloud Run → Jobs → customers-build → the build-selfcheck execution"
   FAILED=1
@@ -209,7 +209,7 @@ if [ "$CUST_API_OK" != skipped ]; then
   # Through the website, as a browser would call it, with no sign-in: must be refused (401).
   UNSIGNED=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 "https://$PROJECT_ID.web.app/customers-api/me" 2>/dev/null || echo 000)
   if [ "$CUST_API_OK" = 1 ] && [ "$UNSIGNED" = 401 ]; then
-    echo "   ok    customer database: API queries run (preview, search, person and household pages, notes, removals, financial aid), unsigned requests refused"
+    echo "   ok    customer database: API queries run (preview, search, person and household pages, notes, removals, financial aid, detail, money, schools), unsigned requests refused"
   elif [ "$CUST_API_OK" != 1 ]; then
     echo "   FAIL  customer database: API queries — Logs: Cloud Run → Jobs → customers-api-check → the latest execution"
     FAILED=1

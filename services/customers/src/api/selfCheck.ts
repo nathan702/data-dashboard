@@ -2,12 +2,14 @@ import { PREVIEW_VIEWS } from "@dash/shared";
 import type { Logger } from "../log.js";
 import { parseSearch, type ParsedSearch } from "../match/search.js";
 import type { AccessListStore } from "./access.js";
+import { loadOfficialSchools, MemoryPageSettings, SchoolNames, type PageSettingsStore } from "./pageSettings.js";
 import type { AdminStore, CrmStore, PreviewStore } from "./store.js";
 
 /** Tables every preview, search and page query reads; the build writes them all. */
 export const PREVIEW_TABLES = [
   "source_records", "people", "households", "household_members", "match_links", "match_stats", "match_guards",
   "search_keys", "person_activity", "household_activity", "aid_candidates", "household_aid",
+  "camper_sessions", "person_bookings", "money_lines", "household_facts", "school_spellings",
 ];
 
 /** One made-up search of each kind (and both name forms), so every search query runs on the real tables. */
@@ -29,10 +31,13 @@ export async function apiSelfCheck(
     admin: AdminStore;
     scratch: AdminStore & { dropScratch(): Promise<void> };
     access: AccessListStore;
+    /** Settings → Schools and Seasons (Firestore); none saved when absent. */
+    pageSettings?: PageSettingsStore;
   },
   log: Logger,
 ): Promise<boolean> {
   const { preview, crm, admin, scratch, access } = deps;
+  const pageSettings = deps.pageSettings ?? new MemoryPageSettings();
   let personId: string | null = null;
   let householdId: string | null = null;
   const checks: Array<[string, () => Promise<boolean>]> = [
@@ -170,6 +175,41 @@ export async function apiSelfCheck(
       const got = await scratch.getAidRules();
       await scratch.setAidRules([], "selfcheck@example.com");
       return JSON.stringify(got) === JSON.stringify([{ kind: "category", value: "Selfcheck" }, { kind: "item", value: "Selfcheck Item" }]) && (await scratch.getAidRules()).length === 0;
+    }],
+    // PR 7b: full detail. Reads on the real tables; counts only.
+    ["detail_queries", async () => {
+      const h = householdId ? await crm.householdPage(householdId) : null;
+      const camper = h?.members.find((m) => m.role === "camper");
+      const p = camper ? await crm.personPage(camper.personId) : null;
+      log.info("api selfcheck detail", {
+        householdSessions: h?.detail.sessions.length ?? -1, householdBookings: h?.detail.bookings.length ?? -1, facts: h?.facts !== null && h?.facts !== undefined,
+        located: !!h?.facts?.location, camperSessions: p?.detail.sessions.length ?? -1, camperSeasons: p?.detail.camperSeasons.length ?? -1,
+      });
+      const rounded = !h?.facts?.location || (Math.abs(h.facts.location.lat * 1000 - Math.round(h.facts.location.lat * 1000)) < 1e-6 && Math.abs(h.facts.location.lon * 1000 - Math.round(h.facts.location.lon * 1000)) < 1e-6);
+      return (!householdId || h !== null) && (!camper || p !== null) && rounded;
+    }],
+    ["money_queries", async () => {
+      const [p, h, none] = await Promise.all([
+        personId ? crm.money("person", personId) : Promise.resolve(null),
+        householdId ? crm.money("household", householdId) : Promise.resolve(null),
+        crm.money("person", "p_0000000000000000"),
+      ]);
+      const lines = (m: typeof p) => m?.seasons.reduce((a, s) => a + s.lines.length, 0) ?? -1;
+      log.info("api selfcheck money", { personSeasons: p?.seasons.length ?? -1, personLines: lines(p), householdSeasons: h?.seasons.length ?? -1, householdLines: lines(h) });
+      return (!personId || p !== null) && (!householdId || h !== null) && none === null;
+    }],
+    ["school_names", async () => {
+      const official = loadOfficialSchools();
+      const spellings = await crm.schoolSpellings();
+      const name = await new SchoolNames(pageSettings, official, async () => spellings).namer();
+      const named = spellings.filter((s) => name(s.entered) !== null).length;
+      log.info("api selfcheck schools", { spellings: spellings.length, official: official.length, named });
+      return official.length > 0 && (spellings.length === 0 || named > 0);
+    }],
+    ["season_starts_readable", async () => {
+      const starts = await pageSettings.campminderStarts();
+      log.info("api selfcheck season starts", { seasons: Object.keys(starts).length });
+      return typeof starts === "object";
     }],
     ["access_log_round_trip", async () => {
       await scratch.ensureTables();

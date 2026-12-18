@@ -272,6 +272,8 @@ export interface CrmPersonDetail {
   };
   households: Array<CrmHouseholdRef & { memberCount: number }>;
   activity: CrmActivityRow[];
+  /** PR 7b: camp sessions, what Campminder says per season, FareHarbor bookings. */
+  detail: CrmDetail;
 }
 
 export interface CrmMember {
@@ -302,6 +304,9 @@ export interface CrmHouseholdDetail {
   };
   members: CrmMember[];
   activity: CrmActivityRow[];
+  /** PR 7b: the members' camp sessions and bookings, and the household's facts. */
+  detail: CrmDetail;
+  facts: CrmHouseholdFacts | null;
 }
 
 // ---- Notes, financial aid, removal (PR 8) ----
@@ -421,3 +426,131 @@ export interface AidSettingsResponse {
  * a test keeps it so.
  */
 export const NEVER_FILTER_OR_EXPORT = ["financial_aid", "aid", "notes"] as const;
+
+// ---- Full person and household detail (PR 7b) ----
+
+/** Camp Poolesville's reference point for distances (the town centre). */
+export const POOLESVILLE = { lat: 39.1459, lon: -77.4169 } as const;
+
+/** One Campminder session of a camper, any status (not enrolled ones are shown greyed). */
+export interface CrmCampSession {
+  /** The camper's person id. */
+  personId: string;
+  season: number;
+  sessionName: string;
+  program: string | null;
+  businessLine: string;
+  statusCode: string;
+  status: string | null;
+  /** status_code = 'EN'. */
+  enrolled: boolean;
+  weekStart: number | null;
+  weekEnd: number | null;
+  /** ISO dates. */
+  start: string | null;
+  end: string | null;
+}
+
+/** What Campminder says about a camper in a season. */
+export interface CrmCamperSeason {
+  personId: string;
+  season: number;
+  /** The school after Settings → Schools' cleanup (null: none or not a school). */
+  school: string | null;
+  schoolGrade: string | null;
+  campGrade: string | null;
+  gender: string | null;
+  yearsAsCamper: number | null;
+}
+
+export interface CrmGuestType {
+  type: string;
+  count: number;
+}
+
+/** One FareHarbor booking of a person (cancelled ones are shown greyed). */
+export interface CrmBooking {
+  /** The person whose booking it is (their FareHarbor contact record). */
+  personId: string;
+  bookingUuid: string;
+  season: number;
+  businessLine: string;
+  company: string;
+  item: string;
+  status: string | null;
+  serviceDate: string | null;
+  bookedDate: string | null;
+  guests: number;
+  guestTypes: CrmGuestType[];
+  cancelled: boolean;
+  /** Admins only (dollars, the booking total less refunds); absent for everyone else. */
+  amount?: number | null;
+}
+
+/** A household's facts from Campminder (its primary home): location rounded to about 100 m. */
+export interface CrmHouseholdFacts {
+  distanceMiles: number | null;
+  location: { lat: number; lon: number } | null;
+  parentOccupations: string[];
+  heardAbout: string | null;
+}
+
+/** Shared by the person and household pages. */
+export interface CrmDetail {
+  /** Campminder season start dates set on Settings → Seasons (the week grid's calendar). */
+  campminderStarts: Record<string, string>;
+  sessions: CrmCampSession[];
+  camperSeasons: CrmCamperSeason[];
+  bookings: CrmBooking[];
+}
+
+/** A Campminder charge or credit (payments and refunds are left out, so no balance is shown). */
+export interface CrmMoneyLine {
+  personId: string;
+  season: number;
+  type: "debit" | "credit";
+  category: string | null;
+  item: string | null;
+  sessionName: string | null;
+  postDate: string | null;
+  /** Dollars, Campminder's signs: charges positive, credits negative. */
+  amount: number;
+}
+
+export interface CrmMoneySeason {
+  season: number;
+  charges: number;
+  credits: number;
+  /** Charges less credits (not a balance: payments aren't included). */
+  net: number;
+  /** FareHarbor bookings' totals that season. */
+  bookings: number;
+  lines: CrmMoneyLine[];
+}
+
+/** Admins only; opening it is logged as money_view. */
+export interface CrmMoneyResponse {
+  seasons: CrmMoneySeason[];
+}
+
+/** Rounds a coordinate to 3 decimals (about 100 m). */
+export const roundCoord = (v: number) => Math.round(v * 1000) / 1000;
+
+/** Straight-line miles between two points. */
+export function milesBetween(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
+  const r = (d: number) => (d * Math.PI) / 180;
+  const dLat = r(b.lat - a.lat);
+  const dLon = r(b.lon - a.lon);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(dLon / 2) ** 2;
+  return 3958.8 * 2 * Math.asin(Math.sqrt(h));
+}
+
+/** "2 Adult, 1 Child" → types and counts (FareHarbor's customer breakdown). */
+export function parseGuestTypes(breakdown: string | null | undefined): CrmGuestType[] {
+  const out: CrmGuestType[] = [];
+  for (const part of (breakdown ?? "").split(",")) {
+    const m = part.trim().match(/^(\d+)\s+(.+)$/);
+    if (m) out.push({ type: m[2]!.trim(), count: Number(m[1]) });
+  }
+  return out;
+}

@@ -251,7 +251,7 @@ const Side = ({ s }: { s: PreviewLinkSide }) => (
   </>
 );
 
-function LinkRows({ rows, showResult }: { rows: PreviewLinkRow[]; showResult?: boolean }) {
+export function LinkRows({ rows, showResult }: { rows: PreviewLinkRow[]; showResult?: boolean }) {
   return (
     <SimpleTable head={["Record", "Other record", "Rule", showResult ? "Result" : "Why kept apart"]} empty={rows.length === 0}>
       {rows.map((r, i) => (
@@ -373,7 +373,7 @@ export function Facts({ rows }: { rows: Array<[string, ReactNode]> }) {
   );
 }
 
-function RecordRows({ rows, current }: { rows: PreviewSourceRecord[]; current?: string }) {
+export function RecordRows({ rows, current }: { rows: PreviewSourceRecord[]; current?: string }) {
   return (
     <SimpleTable head={["Source", "Source id", "Kind", "First name", "Last name", "Emails", "Phones", "Address (as matched)", "Left out#", ...(current ? [] : ["Person"])]} empty={rows.length === 0}>
       {rows.map((r) => (

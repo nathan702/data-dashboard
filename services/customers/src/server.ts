@@ -5,6 +5,7 @@ import { MemoryAccessList } from "./api/access.js";
 import { createCustomersApi } from "./api/app.js";
 import { BigQueryAdminStore, BigQueryCustomersStore } from "./api/bigqueryStore.js";
 import { FirestoreAccessList } from "./api/firestoreAccess.js";
+import { FirestorePageSettings, loadOfficialSchools, MemoryPageSettings } from "./api/pageSettings.js";
 import { MemoryAdminStore, MemoryCrmStore, MemoryPreviewStore } from "./api/store.js";
 import { DEMO_CONTACTS } from "./demo.js";
 import { makeLogger } from "./log.js";
@@ -12,6 +13,7 @@ import { PSEUDONYMIZATION_SECRET } from "./job.js";
 import { buildActivity } from "./match/activity.js";
 import { buildAid } from "./match/aid.js";
 import { buildMatches } from "./match/build.js";
+import { buildDetails } from "./match/details.js";
 import { demoMarts } from "./match/store.js";
 import { SecretManagerStore } from "./secrets.js";
 
@@ -39,6 +41,7 @@ const marts = demoMarts(demoKey);
 const demoActivity = demoPrevious ? buildActivity(demoPrevious, marts.camp, marts.bookings, demoKey) : null;
 const demoRules = [{ kind: "category" as const, value: "Financial Aid" }];
 const demoAid = demoPrevious ? buildAid(demoPrevious, marts.aidCredits, demoRules, demoKey) : null;
+const demoDetails = demoPrevious ? buildDetails(demoPrevious, marts.details, demoKey) : null;
 const bq = demo ? null : new BigQueryCustomersStore(projectId!, location);
 const memoryAdmin = demo ? new MemoryAdminStore() : null;
 if (memoryAdmin) memoryAdmin.aidRules = demoRules;
@@ -51,10 +54,12 @@ const app = createCustomersApi({
   allowedDomains: allowedDomains.length ? allowedDomains : ["localhost"],
   access: firebase ? new FirestoreAccessList(getFirestore(firebase)) : new MemoryAccessList({ viewers: [], sensitive: [], admins: ["dev@localhost"] }),
   preview: demoBuild ? new MemoryPreviewStore(demoBuild) : bq!,
-  crm: demoBuild ? new MemoryCrmStore(demoBuild, demoActivity, demoAid, memoryAdmin!.removedIds) : bq!,
+  crm: demoBuild ? new MemoryCrmStore(demoBuild, demoActivity, demoAid, memoryAdmin!.removedIds, undefined, demoDetails) : bq!,
   admin,
   log,
   hashKey: async () => (demo ? demoKey : secrets?.get(PSEUDONYMIZATION_SECRET)),
+  pageSettings: firebase && !demo ? new FirestorePageSettings(getFirestore(firebase)) : new MemoryPageSettings(),
+  officialSchools: demo ? [] : loadOfficialSchools(),
 });
 
 const port = Number(env.PORT ?? 8081);

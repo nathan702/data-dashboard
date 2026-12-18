@@ -4,6 +4,7 @@ import type {
   AidSettingsResponse,
   CrmAidResponse,
   CrmHouseholdDetail,
+  CrmMoneyResponse,
   CrmNotesResponse,
   CrmRemovalsResponse,
   CrmRemoveResponse,
@@ -169,4 +170,9 @@ export function useUndoRemoval() {
     mutationFn: async (removalId: string) => call<{ removalId: string }>(`${BASE}/removals/${encodeURIComponent(removalId)}/undo`, await getToken(), { method: "POST", body: {} }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["customers"] }),
   });
+}
+
+/** Money (PR 7b): admins only, fetched when the Money tab opens (logged as money_view). */
+export function useCrmMoney(kind: NoteTargetKind, id: string | undefined, ready: boolean) {
+  return useCustomersApi<CrmMoneyResponse>(ready && !!id, ["crm-money", kind, id], `/${kind}/${encodeURIComponent(id ?? "")}/money`);
 }

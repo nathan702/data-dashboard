@@ -8,6 +8,8 @@ import {
   type CrmRemovalRow,
   type CrmActivityRow,
   type CrmHouseholdDetail,
+  type CrmHouseholdFacts,
+  type CrmMoneyResponse,
   type CrmPersonDetail,
   type CrmSearchPerson,
   type NoteTargetKind,
@@ -24,8 +26,15 @@ import {
 import { isRateLimit } from "../bigqueryStore.js";
 import type { ParsedSearch } from "../match/search.js";
 import {
+  bookingOrder,
+  camperSeasons,
   CARD_PATTERN,
+  moneyBySeason,
+  sessionOrder,
   shapeMember,
+  toBooking,
+  toSession,
+  type StoreDetail,
   SSN_PATTERN,
   type AccessLogEntry,
   type AdminStore,
@@ -393,7 +402,100 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
       },
       households: households.map((h) => ({ ...householdRef(h), memberCount: num(h.member_count) })),
       activity: activity.map(activityRow),
+      detail: { campminderStarts: {}, ...(await this.detail("person_id = @id", id)) },
     };
+  }
+
+  /** The visible members of a household, as a condition on person_id (parameter @id). */
+  private async membersOf() {
+    return `person_id IN (SELECT person_id FROM ${this.t("household_members")} WHERE household_id = @id ${await this.notRemoved("person_id")})`;
+  }
+
+  /** PR 7b: camp sessions (any status), what Campminder says per season, and bookings, for the people `where` picks. */
+  private async detail(where: string, id: string): Promise<StoreDetail> {
+    const [sessions, bookings] = await Promise.all([
+      (await this.has("camper_sessions"))
+        ? this.query(
+            `SELECT person_id, season, session_name, program, business_line, status_code, status, week_start, week_end,
+               CAST(session_start AS STRING) AS session_start, CAST(session_end AS STRING) AS session_end, gender, camp_grade, school_grade, school, years_as_camper
+             FROM ${this.t("camper_sessions")} WHERE ${where}`,
+            { id },
+          )
+        : Promise.resolve([] as Row[]),
+      (await this.has("person_bookings"))
+        ? this.query(
+            `SELECT person_id, booking_uuid, season, business_line, company, item_name, status, CAST(service_date AS STRING) AS service_day, CAST(booked_date AS STRING) AS booked_day,
+               guests, customer_breakdown, revenue_cents
+             FROM ${this.t("person_bookings")} WHERE ${where}`,
+            { id },
+          )
+        : Promise.resolve([] as Row[]),
+    ]);
+    const n = (v: unknown) => (v == null ? null : num(v));
+    const rows = sessions.map((r) => ({
+      personId: String(r.person_id), season: num(r.season), sessionName: String(r.session_name ?? ""), program: str(r.program), businessLine: str(r.business_line) ?? "unassigned",
+      statusCode: str(r.status_code) ?? "", status: str(r.status), weekStart: n(r.week_start), weekEnd: n(r.week_end), start: str(r.session_start), end: str(r.session_end),
+      gender: str(r.gender), campGrade: str(r.camp_grade), schoolGrade: str(r.school_grade), school: str(r.school), yearsAsCamper: n(r.years_as_camper),
+    }));
+    return {
+      sessions: rows.map(toSession).sort(sessionOrder),
+      camperSeasons: camperSeasons(rows),
+      bookings: bookings
+        .map((b) =>
+          toBooking({
+            personId: String(b.person_id), bookingUuid: String(b.booking_uuid), season: num(b.season), businessLine: str(b.business_line) ?? "unassigned", company: str(b.company) ?? "", item: str(b.item_name) ?? "(no item)",
+            status: str(b.status), serviceDate: str(b.service_day), bookedDate: str(b.booked_day), guests: num(b.guests), customerBreakdown: str(b.customer_breakdown), revenueCents: n(b.revenue_cents),
+          }),
+        )
+        .sort(bookingOrder),
+    };
+  }
+
+  private async facts(id: string): Promise<CrmHouseholdFacts | null> {
+    if (!(await this.has("household_facts"))) return null;
+    const rows = await this.query(`SELECT lat, lon, distance_miles, parent_occupations, heard_about FROM ${this.t("household_facts")} WHERE household_id = @id LIMIT 1`, { id });
+    const f = rows[0];
+    if (!f) return null;
+    return {
+      distanceMiles: f.distance_miles == null ? null : Number(f.distance_miles),
+      location: f.lat != null && f.lon != null ? { lat: Number(f.lat), lon: Number(f.lon) } : null,
+      parentOccupations: arr(f.parent_occupations),
+      heardAbout: str(f.heard_about),
+    };
+  }
+
+  async money(kind: NoteTargetKind, id: string): Promise<CrmMoneyResponse | null> {
+    if (!(await this.has("people", "households", "household_members"))) return null;
+    const exists = kind === "person"
+      ? await this.query(`SELECT person_id FROM ${this.t("people")} WHERE person_id = @id ${await this.notRemoved("person_id")}`, { id })
+      : await this.query(`SELECT household_id FROM ${this.t("households")} WHERE household_id = @id`, { id });
+    if (!exists.length) return null;
+    const where = kind === "person" ? "person_id = @id" : await this.membersOf();
+    const [lines, bookings] = await Promise.all([
+      (await this.has("money_lines"))
+        ? this.query(
+            `SELECT person_id, season, line_type, category, item, session_name, CAST(post_date AS STRING) AS post_day, amount_cents
+             FROM ${this.t("money_lines")} WHERE ${where}`,
+            { id },
+          )
+        : Promise.resolve([] as Row[]),
+      (await this.has("person_bookings"))
+        ? this.query(`SELECT season, revenue_cents FROM ${this.t("person_bookings")} WHERE ${where} AND revenue_cents IS NOT NULL`, { id })
+        : Promise.resolve([] as Row[]),
+    ]);
+    return moneyBySeason(
+      lines.map((l) => ({
+        personId: String(l.person_id), season: num(l.season), type: l.line_type === "credit" ? ("credit" as const) : ("debit" as const), category: str(l.category), item: str(l.item),
+        sessionName: str(l.session_name), postDate: str(l.post_day), cents: num(l.amount_cents),
+      })),
+      bookings.map((b) => ({ season: num(b.season), revenueCents: num(b.revenue_cents) })),
+    );
+  }
+
+  async schoolSpellings() {
+    if (!(await this.has("school_spellings"))) return [];
+    const rows = await this.query(`SELECT entered, campers FROM ${this.t("school_spellings")} ORDER BY campers DESC, entered`);
+    return rows.map((r) => ({ entered: String(r.entered), campers: num(r.campers) }));
   }
 
   async householdPage(id: string): Promise<CrmHouseholdDetail | null> {
@@ -432,6 +534,8 @@ export class BigQueryCustomersStore extends BigQueryPreviewStore implements CrmS
         }),
       ),
       activity: activity.map(activityRow),
+      detail: { campminderStarts: {}, ...(await this.detail(await this.membersOf(), id)) },
+      facts: await this.facts(id),
     };
   }
 
@@ -695,10 +799,14 @@ export class BigQueryAdminStore implements AdminStore {
 
   async listRemovals(): Promise<CrmRemovalRow[]> {
     const rows = await this.q(
-      `SELECT removal_id, ${TS("MIN(removed_at)")} AS removed_at, ANY_VALUE(removed_by) AS removed_by, MAX(reason) AS reason,
-         ARRAY_CONCAT_AGG(sources) AS sources, COUNTIF(kind != 'person') AS identifiers
-       FROM ${this.t("removals")} WHERE removal_id IS NOT NULL
-       GROUP BY removal_id ORDER BY MIN(removed_at) DESC LIMIT 500`,
+      // Ordered by a differently named column: "ORDER BY MIN(removed_at)" would read the
+      // output column removed_at (already an aggregate) and BigQuery refuses it.
+      `SELECT removal_id, ${TS("first_at")} AS removed_at, removed_by, reason, sources, identifiers FROM (
+         SELECT removal_id, MIN(removed_at) AS first_at, ANY_VALUE(removed_by) AS removed_by, MAX(reason) AS reason,
+           ARRAY_CONCAT_AGG(sources) AS sources, COUNTIF(kind != 'person') AS identifiers
+         FROM ${this.t("removals")} WHERE removal_id IS NOT NULL
+         GROUP BY removal_id
+       ) ORDER BY first_at DESC LIMIT 500`,
     );
     return rows.map((r) => ({ removalId: String(r.removal_id), removedAt: str(r.removed_at), removedBy: str(r.removed_by), reason: str(r.reason), sources: arr(r.sources), identifiers: num(r.identifiers) }));
   }

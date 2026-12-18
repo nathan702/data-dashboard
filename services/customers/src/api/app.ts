@@ -9,6 +9,8 @@ import {
   NOTE_MAX_LENGTH,
   type AidSettingsResponse,
   type CrmAidResponse,
+  type CrmDetail,
+  type CrmMoneyResponse,
   type CrmNotesResponse,
   type CrmRemovalsResponse,
   type CrmRemoveResponse,
@@ -22,7 +24,8 @@ import { parseSearch } from "../match/search.js";
 import { emailRemovalHash, phoneRemovalHash, sourceRemovalHash } from "../removal.js";
 import { keyedHash } from "../keyedHash.js";
 import type { ContactSource } from "../types.js";
-import { cleanAccessList, identify, requireLevel, type AccessListStore, type AuthDeps } from "./access.js";
+import { cleanAccessList, hasLevel, identify, requireLevel, type AccessListStore, type AuthDeps } from "./access.js";
+import { MemoryPageSettings, SchoolNames, type PageSettingsStore } from "./pageSettings.js";
 import { isHouseholdId, isPersonId, type AdminStore, type CrmStore, type NoteTarget, type PreviewStore, type RemovalWrite } from "./store.js";
 
 export interface CustomersApiOptions {
@@ -37,6 +40,10 @@ export interface CustomersApiOptions {
   log: Logger;
   /** The pseudonymization key, for removal hashes (PR 8). Read only when someone removes a person. */
   hashKey: () => Promise<string | undefined>;
+  /** Settings → Schools and Seasons from Firestore (PR 7b); defaults to none saved. */
+  pageSettings?: PageSettingsStore;
+  /** The official school directory (PR 7b); empty matches schools among the spellings. */
+  officialSchools?: import("@dash/shared").OfficialSchool[];
 }
 
 /** Every route lives under /customers-api, the path Firebase Hosting sends here. */
@@ -124,6 +131,25 @@ export function createCustomersApi(opts: CustomersApiOptions) {
     res.json(body);
   });
 
+  // ---- Full detail (PR 7b) ----
+  const pageSettings = opts.pageSettings ?? new MemoryPageSettings();
+  const schoolNames = new SchoolNames(pageSettings, opts.officialSchools ?? [], () => opts.crm.schoolSpellings());
+  /**
+   * The detail as each level may see it: schools named through Settings →
+   * Schools, and booking amounts for admins only (money is admins only; balances
+   * are never sent to anyone).
+   */
+  const shapeDetail = async (req: Request, d: CrmDetail): Promise<CrmDetail> => {
+    const admin = hasLevel(req.customerViewer?.level ?? null, "admin");
+    const [name, campminderStarts] = await Promise.all([schoolNames.namer(), pageSettings.campminderStarts()]);
+    return {
+      campminderStarts,
+      sessions: d.sessions,
+      camperSeasons: d.camperSeasons.map((c) => ({ ...c, school: name(c.school) })),
+      bookings: d.bookings.map(({ amount, ...b }) => (admin ? { ...b, amount: amount ?? null } : b)),
+    };
+  };
+
   api.get("/person/:id", viewer, async (req, res) => {
     const id = String(req.params.id);
     const out = isPersonId(id) ? await opts.crm.personPage(id) : null;
@@ -132,7 +158,7 @@ export function createCustomersApi(opts: CustomersApiOptions) {
       res.status(404).json({ error: "No such person" });
       return;
     }
-    res.json(out);
+    res.json({ ...out, detail: await shapeDetail(req, out.detail) });
   });
 
   api.get("/household/:id", viewer, async (req, res) => {
@@ -143,8 +169,24 @@ export function createCustomersApi(opts: CustomersApiOptions) {
       res.status(404).json({ error: "No such household" });
       return;
     }
-    res.json(out);
+    res.json({ ...out, detail: await shapeDetail(req, out.detail) });
   });
+
+  // Money (PR 7b): admins only, logged before it's sent. Charges and credits, never payments or balances.
+  for (const kind of ["person", "household"] as const) {
+    api.get(`/${kind}/:id/money`, requireLevel("admin"), async (req, res) => {
+      const id = String(req.params.id);
+      const valid = kind === "person" ? isPersonId(id) : isHouseholdId(id);
+      const out = valid ? await opts.crm.money(kind, id) : null;
+      await logged(req, "money_view", valid ? id : null, out?.seasons.reduce((a, s) => a + s.lines.length, 0) ?? 0);
+      if (!out) {
+        res.status(404).json({ error: kind === "person" ? "No such person" : "No such household" });
+        return;
+      }
+      const body: CrmMoneyResponse = out;
+      res.json(body);
+    });
+  }
 
   const sensitive = requireLevel("sensitive");
 

@@ -162,14 +162,17 @@ async function runApiSelfCheck(projectId: string, location: string, log: Logger)
   const { FirestoreAccessList } = await import("./api/firestoreAccess.js");
   const { BigQueryAdminStore, BigQueryCustomersStore } = await import("./api/bigqueryStore.js");
   const { apiSelfCheck } = await import("./api/selfCheck.js");
+  const { FirestorePageSettings } = await import("./api/pageSettings.js");
   const store = new BigQueryCustomersStore(projectId, location);
+  const db = getFirestore(initializeApp({ projectId }));
   return apiSelfCheck(
     {
       preview: store,
       crm: store,
       admin: new BigQueryAdminStore(projectId, location),
       scratch: new BigQueryAdminStore(projectId, location, "_selfcheck_"),
-      access: new FirestoreAccessList(getFirestore(initializeApp({ projectId }))),
+      access: new FirestoreAccessList(db),
+      pageSettings: new FirestorePageSettings(db),
     },
     log,
   );
