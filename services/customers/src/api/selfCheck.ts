@@ -180,6 +180,22 @@ export async function apiSelfCheck(
       await scratch.setAidRules([], "selfcheck@example.com");
       return JSON.stringify(got) === JSON.stringify([{ kind: "category", value: "Selfcheck" }, { kind: "item", value: "Selfcheck Item" }]) && (await scratch.getAidRules()).length === 0;
     }],
+    // PR 10: Settings → HubSpot. HubSpot's lists on the real table (before the
+    // first HubSpot read it's simply empty), the real settings readable, and a
+    // save and read back on a scratch table.
+    ["hubspot_catalog_query", async () => {
+      const c = await preview.hubspotCatalog();
+      log.info("api selfcheck hubspot catalog", { read: c.readAt !== null, contactProperties: c.contactProperties.length, dealProperties: c.dealProperties.length, contactLabels: c.contactLabels.length, dealLabels: c.dealLabels.length, counts: c.counts.length });
+      return Array.isArray(c.contactProperties) && Array.isArray(c.counts);
+    }],
+    ["hubspot_settings_round_trip", async () => {
+      const real = await admin.getHubspotSettings();
+      const probe = { ...real, contactTypeProperty: "selfcheck_type", participantTypes: ["Selfcheck Waiver"], marketingNo: ["No"], childLabels: ["USER_DEFINED:1"], labelDescribes: "to" as const };
+      await scratch.setHubspotSettings(real, "selfcheck@example.com");
+      await scratch.setHubspotSettings(probe, "selfcheck@example.com");
+      const got = await scratch.getHubspotSettings();
+      return JSON.stringify(got) === JSON.stringify(probe);
+    }],
     // PR 7b: full detail. Reads on the real tables; counts only.
     ["detail_queries", async () => {
       const h = householdId ? await crm.householdPage(householdId) : null;

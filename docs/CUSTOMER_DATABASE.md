@@ -1,8 +1,9 @@
 # Customer database + email sync (roadmap item 15): plan
 
 Status: **privacy design signed off (with the changes below); build plan
-agreed. Phase 1 built through PR 6 (match preview); next, your review of the
-preview (PR 6's ⏸).**
+agreed. Phases 1 and 2 built (through PR 8 and 7e); Phase 3 started: PR 10a
+(HubSpot ingestion and Settings) built, 10b (HubSpot preview and joining)
+next.**
 
 Decisions so far:
 - Per-person campaign history, free-text notes and financial aid status
@@ -49,8 +50,8 @@ allows it, they use their own credentials.
 | **FareHarbor** | Each booking's contact: one full-name field, email, phone, and whether they ticked "subscribe to email updates". No address | The same External API the dashboard already uses: re-read bookings and keep only the `contact` block, keyed by booking id | None. The same API keys cover it; the new account is given read access to those two secrets | The name is one string (splitting it into first and last is a best guess). Custom-field answers (participants' names, notes) are never read. No address, so no address matching |
 | **Square** | Customer directory: given and family name, email, phone, address, and an `email_unsubscribed` preference. Orders and payments carry a `customer_id` when a customer is attached | Customers API (`ListCustomers` / `SearchCustomers`), linked to orders by `customer_id` | A **new Square application** with its own production access token, in a new secret. Square personal access tokens can't be limited to one permission, so this token is as powerful as the existing one; the gain is that only the new account can read it. (An OAuth app limited to `CUSTOMERS_READ` + `ORDERS_READ` is possible but much more work) | Most Farm Store and concession sales have no customer attached (cash, a card with no receipt email), so Square adds fewer people than its sales numbers suggest |
 | **Shopify** | Customers: first and last name, email, phone, default address, email and SMS marketing consent. Orders point to a customer | Admin GraphQL `customers` query, plus each order's customer id | A **second Dev Dashboard app** ("Customer database") with `read_customers` and `read_orders` (+ `read_all_orders` for full history), and **protected customer data access** at Level 2 (name, email, phone, address), declared in the app's settings. The existing dashboard app keeps its current scopes | Guest checkouts still have a customer record with the email. Full order history needs Shopify's `read_all_orders` approval again for the new app |
-| **HubSpot** | Contacts: name, email, phone, address, linked to deals. Subscription status via the communication preferences API | CRM contacts API, plus deal-to-contact associations | A **second service key** with `crm.objects.contacts.read` (+ `communication_preferences.read` if HubSpot's opt-outs should count too). The existing key stays deals-only | Most deal contacts are teachers and school staff (Education Programs, CHAPs group bookings), not families: kept as people of type "organization contact", outside households, unless chosen on purpose |
-| **HubSpot waivers** | Waiver contacts, brought into HubSpot from elsewhere and kept **only as contacts**: identified by contact properties, associated with programs and companies, and with their parents through **association labels** | CRM contacts API filtered by the waiver properties; associations API (v4) for the labelled parent links and the program / company links. The parent labels give households directly (participant ↔ parent) | Covered by the same second key: `crm.objects.contacts.read` and `crm.objects.companies.read`, plus `crm.objects.custom.read` and `crm.schemas.custom.read` if "programs" is a custom object. Which properties mark a waiver contact, which properties are kept and which labels mean "parent" are chosen on Settings, from HubSpot's own lists | Waiver properties may include medical, allergy and emergency-contact answers: only allow-listed properties are kept (name, email, phone, address, date signed, which waiver, participant age), everything else is dropped. Emergency contacts aren't imported unless decided |
+| **HubSpot** | Every contact: name, email, phone, address, contact type, linked companies (schools) and programs (HubSpot's deals, renamed "Programs"). School staff contacts often carry phone, address and job title | All contacts read every hour (latest copy only) with the customer database's own service key; associations API (v4) for the links to companies and programs (decided 2026-12-18, PR 10) | A **second service key** (`hubspot-customers-key`, readable by `customers-ingest` only) with `crm.objects.contacts.read`, `crm.schemas.contacts.read`, `crm.objects.companies.read`, `crm.objects.deals.read` and `crm.schemas.deals.read`. The dashboard's key stays as it is. No custom-object or communication-preferences scopes: programs are deals, and only the waiver's "Marketing OK?" counts | School staff are "school program contacts": outside households unless their other records put them in one (a teacher who is also a camp parent) |
+| **HubSpot waivers** | Waiver contacts (contact type "Waiver Submission"): name and email only (no phone or address), date added (the date signed), "Marketing OK?", birth date once the form fills a HubSpot property; linked to programs (deals), with the labels **Child** and **Parent/Guardian** between contacts and **Waiver Signer Only** on a parent's link to a program they signed for but didn't attend | The same read; the contact-to-contact labels give households directly (participant ↔ parent) | Covered by the same key. Which contact-type values mark waiver participants and school contacts, which labels mean child, parent, "leave out" and "signed only", and which properties are Marketing OK?, birth date, job title and program date are chosen on Settings → HubSpot, from HubSpot's own lists | Only allow-listed properties are asked for (name, email, phone, address, date added, Marketing OK?, birth date, job title), so nothing else is ever received: no medical, allergy or emergency-contact answers. Contacts linked only by a "leave out" label (emergency contacts) aren't imported. People who answer No to Marketing OK? are kept, marked, and never emailed |
 | **Emma** (email tool) | Members: email, name fields, status (active / opted out / error), groups; mailings with opens and clicks | Emma API: account id plus public and private API keys | New secrets `emma-account-id`, `emma-public-key`, `emma-private-key`, readable only by the sync account. Read access first; write (add members to a group) only in Phase 5 | **To check before Phase 5:** that the API (now under Marigold) still offers these endpoints, and how a bulk import treats addresses that already opted out. Built behind an "email tool" interface so it can be swapped for another tool |
 
 **One finding about today's setup:** `infra/setup.sh` gives
@@ -120,7 +121,11 @@ rule that matched each one.
 
 - **Campers (minors):** first and last name (needed to tell siblings apart
   and to match), **age on June 1 of next summer and birth year** worked out
-  on import, and their camp history from the marts. Not stored: birth date,
+  on import, and their camp history from the marts. *Changed 2026-12-18,
+  approved by the user (PR 10 planning):* full **birth dates** are to be
+  kept for everyone (campers, HubSpot participants and parents), for
+  filtering by exact age; viewers will see age and birth year, admins the
+  full date. Built in its own PR after PR 10b; until then, birth year only. Not stored: birth date,
   photos. *Changed 2026-12-18, approved by the user (PR 7b):* school (named
   as on Settings → Schools), school grade, camp grade and gender per season,
   and years as a camper are now copied from the marts and shown to every CRM
@@ -176,7 +181,10 @@ Never stored:
   including waiver answers about them.
 - Full birth dates, Social Security numbers.
 - Source free-text (FareHarbor custom-field answers, HubSpot notes and
-  emails, Campminder text answers) unless decided per source.
+  emails, Campminder text answers) unless decided per source. *Decided for
+  HubSpot (PR 10):* program (deal) names, company (school) names and school
+  contacts' job titles are kept, to show how a contact is connected to
+  Calleva. The user judged program names not private.
 - Campminder balances owed per family (PR 7b copies charges and credits
   only, never payments or refunds, so no balance can be worked out).
 - Downloaded contact files: the app has no CSV or "copy emails" for
@@ -861,13 +869,77 @@ instance cold). Decisions made while building:
 
 ### Session 5 — HubSpot (Phase 3)
 
-**PR 10 · HubSpot contacts and waivers.** Deal contacts as organization
-contacts; waiver contacts by their properties; parent association labels as
-household links; companies and programs. Settings: which properties mark a
-waiver contact, which are kept, which labels mean parent. Own preview
-before it joins.
-- *You:* a second HubSpot service key with the scopes in section 2, stored
-  with the `gcloud` command in the PR.
+**PR 10 · HubSpot contacts and waivers**, in two pull requests (agreed):
+10a reads HubSpot into `raw_contacts` with Settings → HubSpot, and nothing
+joins matching; 10b adds HubSpot's own preview, then joins it.
+
+**PR 10a · HubSpot ingestion and Settings** (built). Decisions made while
+planning and building (answers of 2026-12-18):
+- *Every contact, every hour.* All HubSpot contacts are read (not only
+  waivers or deal contacts), in the hourly `customers-ingest` job after
+  Campminder: the contact list, then their links to other contacts,
+  companies and programs (batch reads), then the companies' and programs'
+  names. The whole read replaces `raw_contacts.hubspot` and its companion
+  tables at once (load jobs), so a changed "Marketing OK?", a new link or a
+  deleted contact shows within the hour; nothing is written unless the read
+  finished. HubSpot gets 6 minutes; FareHarbor then gets 20 minutes less
+  HubSpot's time (at least 5), so a run ends no later than before.
+- *Its own key*, `hubspot-customers-key`, readable by `customers-ingest`
+  only; customers-api never holds it (option a). Settings gets HubSpot's
+  lists through the tables: each run writes them to
+  `raw_contacts.hubspot_catalog` (property names, labels and choices,
+  association labels, and the run's counts; never a contact's details), and
+  every build copies that to `customers.hubspot_catalog` for the API.
+- *Allow-list:* HubSpot is asked only for first and last name, email, phone,
+  mobile phone, street, city, state, ZIP, date added (`createdate`, a
+  waiver's date signed), and the properties chosen on Settings (contact
+  type, Marketing OK?, birth date, job title); deals for name, pipeline and
+  the program date (`start_datetime` unless changed); companies for name.
+  Job title is kept for school program contacts only. Birth dates are kept
+  as a birth year until the birth-date PR.
+- *Kinds:* a contact that is someone's parent (by the labels) is a guardian;
+  a child, or a contact type chosen for waiver participants, a participant;
+  a contact type chosen for school staff (or, if switched on, any contact
+  linked to a company) a school program contact (`org_contact`); everyone
+  else a customer. Most contact types are blank, hence the company switch,
+  off by default because waiver children may be linked to their school.
+- *Labels:* contact-to-contact labels are chosen as the Child side, the
+  Parent/Guardian side, or "leave out" (emergency contacts: such a contact
+  isn't stored unless they're in a program or a parent). Whether a label
+  read on A's link to B describes A (HubSpot's usual) or B is a setting,
+  to be checked in 10b's preview. Links are stored derived, as `parent_of` /
+  `child_of`, `company`, `program` / `signer_only` (the program labels chosen
+  as Waiver Signer Only); links by other labels aren't stored.
+- *Marketing OK?* becomes the record's email consent: the values chosen as
+  No mean never emailed (section 5 already never adds an address a source
+  marks unsubscribed); blank or anything else is unknown (decided).
+- *Tables:* `raw_contacts.hubspot` (the contact columns plus `added_at` and
+  `job_title`, added to every source's table as empty columns),
+  `hubspot_links`, `hubspot_companies`, `hubspot_programs`,
+  `hubspot_catalog`; `customers.hubspot_catalog`;
+  `customers_admin.hubspot_settings` (one row per save, as JSON, with who and
+  when; the ingest reads the latest).
+- *Kept out of matching:* the build no longer reads `raw_contacts.hubspot`
+  until 10b turns it on.
+- *Settings → HubSpot* (admins; `GET`/`PUT /customers-api/settings/hubspot`,
+  logged as `hubspot_settings` and `hubspot_settings_update`): the contact
+  type values with their counts (fixed-choice properties only, never free
+  text), the labels, the program date, Marketing OK? and its answers, birth
+  date and job title, and the last read's counts.
+- *Self-check:* ingest, a whole-table replace with the new columns (and an
+  empty one), each companion table loaded and counted on `_selfcheck_`
+  tables, the settings readable, and HubSpot's lists read with the key
+  (counts logged; "not connected" before the key exists, which passes). The
+  build: the catalog copied to a scratch table with every row. The API: the
+  catalog read, and a settings save and read back on a scratch table.
+- *You:* the key with the scopes above, stored with the `gcloud` command in
+  SETUP.md, then `bash infra/setup.sh`; then choose the settings.
+
+**PR 10b · HubSpot preview, then joining** (next). Parent and child links
+as household links (a parent labelled for many children flagged as
+guarded); the preview of what HubSpot would change (who it joins, by which
+rule, new people, households), then **Turn on**; companies, programs and
+waivers on person pages (new tables in the memory copy).
 
 ### Session 6 — Shopify and Square (Phase 3)
 

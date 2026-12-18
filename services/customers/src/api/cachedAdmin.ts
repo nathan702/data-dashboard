@@ -1,4 +1,4 @@
-import type { AidRule, CrmNote } from "@dash/shared";
+import type { AidRule, CrmHubspotSettings, CrmNote } from "@dash/shared";
 import type { AccessLogEntry, AdminStore, NoteTarget, RemovalWrite } from "./store.js";
 
 /** A note with the source records it follows. */
@@ -124,5 +124,13 @@ export class CachedAdminStore implements AdminStore {
     await this.inner.setAidRules(rules, by);
     this.rules = null;
     await this.getAidRules();
+  }
+
+  // Settings → HubSpot (PR 10): rarely opened, read from BigQuery each time.
+  getHubspotSettings() {
+    return this.inner.getHubspotSettings();
+  }
+  setHubspotSettings(settings: CrmHubspotSettings, by: string) {
+    return this.inner.setHubspotSettings(settings, by);
   }
 }

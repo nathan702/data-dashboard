@@ -406,6 +406,8 @@ export const ACCESS_LOG_ACTION_LABELS: Record<string, string> = {
   aid_view: "Opened financial aid",
   aid_settings: "Opened Settings → Financial aid",
   aid_rules_update: "Changed financial aid rules",
+  hubspot_settings: "Opened Settings → HubSpot",
+  hubspot_settings_update: "Changed HubSpot settings",
   remove: "Removed a person",
   remove_undo: "Undid a removal",
   removals_list: "Opened Removals",
@@ -614,3 +616,156 @@ export function parseGuestTypes(breakdown: string | null | undefined): CrmGuestT
   }
   return out;
 }
+
+// ---- HubSpot contacts and waivers (PR 10) ----
+
+/**
+ * Settings → HubSpot (customers_admin.hubspot_settings), chosen from HubSpot's
+ * own lists. Every HubSpot contact is read; these only decide what kind of
+ * person each is, which labelled links make parents and children, and which
+ * property fills each allow-listed field. Nothing here can add a property to
+ * what's kept: that list is fixed in code (services/customers/src/sources/hubspot.ts).
+ * Labels are given as "category:typeId" (HubSpot's association type).
+ */
+export interface CrmHubspotSettings {
+  /** The contact property that says what kind of contact it is (e.g. Contact type). */
+  contactTypeProperty: string | null;
+  /** Its values for waiver participants (e.g. Waiver Submission). */
+  participantTypes: string[];
+  /** Its values for school program contacts (school staff). */
+  schoolTypes: string[];
+  /** A contact linked to a company is a school program contact too (unless a participant or a parent). */
+  companyMeansSchool: boolean;
+  /** Contact-to-contact labels: the "Child" side and the "Parent/Guardian" side of the pair. */
+  childLabels: string[];
+  parentLabels: string[];
+  /** Whether a label read on contact A's link to contact B describes A ("from") or B ("to"). */
+  labelDescribes: "from" | "to";
+  /** Contact-to-contact labels whose contacts are left out unless they're in a program or a parent (e.g. emergency contacts). */
+  excludedLabels: string[];
+  /** Contact-to-program (deal) labels meaning "signed for a child, didn't take part" (Waiver Signer Only). */
+  signerOnlyLabels: string[];
+  /** The waiver's "Marketing OK?" property and the values meaning yes and no; anything else is unknown. */
+  marketingProperty: string | null;
+  marketingYes: string[];
+  marketingNo: string[];
+  /** Contact birth date property, when there is one. */
+  birthDateProperty: string | null;
+  /** Job title, kept for school program contacts only. */
+  jobTitleProperty: string | null;
+  /** The program (deal) date property. */
+  programDateProperty: string | null;
+}
+
+export const DEFAULT_CRM_HUBSPOT_SETTINGS: CrmHubspotSettings = {
+  contactTypeProperty: null,
+  participantTypes: [],
+  schoolTypes: [],
+  companyMeansSchool: false,
+  childLabels: [],
+  parentLabels: [],
+  labelDescribes: "from",
+  excludedLabels: [],
+  signerOnlyLabels: [],
+  marketingProperty: null,
+  marketingYes: [],
+  marketingNo: [],
+  birthDateProperty: null,
+  jobTitleProperty: "jobtitle",
+  programDateProperty: "start_datetime",
+};
+
+const hsName = z.string().trim().regex(/^[A-Za-z0-9_.-]{1,100}$/);
+const hsValue = z.string().trim().min(1).max(200);
+const hsLabelId = z.string().trim().regex(/^[A-Z_]{1,40}:\d{1,9}$/);
+export const crmHubspotSettingsSchema = z.object({
+  contactTypeProperty: hsName.nullable(),
+  participantTypes: z.array(hsValue).max(50),
+  schoolTypes: z.array(hsValue).max(50),
+  companyMeansSchool: z.boolean(),
+  childLabels: z.array(hsLabelId).max(20),
+  parentLabels: z.array(hsLabelId).max(20),
+  labelDescribes: z.enum(["from", "to"]),
+  excludedLabels: z.array(hsLabelId).max(20),
+  signerOnlyLabels: z.array(hsLabelId).max(20),
+  marketingProperty: hsName.nullable(),
+  marketingYes: z.array(hsValue).max(20),
+  marketingNo: z.array(hsValue).max(20),
+  birthDateProperty: hsName.nullable(),
+  jobTitleProperty: hsName.nullable(),
+  programDateProperty: hsName.nullable(),
+});
+
+/** Saved settings, read forgivingly: anything missing or invalid falls back to the default. */
+export function parseCrmHubspotSettings(json: string | null | undefined): CrmHubspotSettings {
+  if (!json) return DEFAULT_CRM_HUBSPOT_SETTINGS;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(json);
+  } catch {
+    return DEFAULT_CRM_HUBSPOT_SETTINGS;
+  }
+  const parsed = crmHubspotSettingsSchema.partial().safeParse(raw);
+  if (!parsed.success) return DEFAULT_CRM_HUBSPOT_SETTINGS;
+  const out = { ...DEFAULT_CRM_HUBSPOT_SETTINGS };
+  for (const [k, v] of Object.entries(parsed.data)) if (v !== undefined) (out as Record<string, unknown>)[k] = v;
+  return out;
+}
+
+/** A HubSpot property as Settings lists it (contacts or deals). */
+export interface CrmHubspotProperty {
+  name: string;
+  label: string;
+  type: string;
+  /** Dropdown and yes/no choices: internal value and label. */
+  options: Array<{ value: string; label: string }>;
+}
+
+/** A HubSpot association label ("category:typeId"). */
+export interface CrmHubspotLabel {
+  id: string;
+  label: string;
+}
+
+/**
+ * HubSpot's own lists (read by the ingest, copied by the build), and the last
+ * read's counts. Metadata only: never a contact's details.
+ */
+export interface CrmHubspotCatalog {
+  /** When the ingest last read the lists; null before it has. */
+  readAt: string | null;
+  contactProperties: CrmHubspotProperty[];
+  dealProperties: CrmHubspotProperty[];
+  contactLabels: CrmHubspotLabel[];
+  dealLabels: CrmHubspotLabel[];
+  /** The last read's counts (contacts, by kind, programs, links…). */
+  counts: Array<{ name: string; n: number }>;
+  /** Contacts per value of the contact type property (as last saved). */
+  typeCounts: Array<{ value: string; n: number }>;
+}
+
+export interface CrmHubspotSettingsResponse {
+  settings: CrmHubspotSettings;
+  catalog: CrmHubspotCatalog;
+}
+
+/** Plain words for the counts the ingest writes. */
+export const CRM_HUBSPOT_COUNT_LABELS: Record<string, string> = {
+  contacts: "Contacts read",
+  kept: "Contacts kept",
+  participant: "Waiver participants",
+  guardian: "Parents / guardians",
+  org_contact: "School program contacts",
+  customer: "Other contacts",
+  excluded: "Left out (only linked by an excluded label)",
+  removed: "Left out (removed in the CRM)",
+  parent_links: "Parent–child links",
+  programs: "Programs",
+  program_links: "Contact–program links",
+  signer_only: "Signed for a child only",
+  companies: "Companies",
+  marketing_yes: "Marketing OK: yes",
+  marketing_no: "Marketing OK: no",
+  marketing_unknown: "Marketing OK: blank or other",
+  with_birth_date: "With a birth date",
+};

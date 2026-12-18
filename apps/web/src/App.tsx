@@ -9,6 +9,7 @@ import { ChooseMode } from "./pages/ChooseMode";
 import { AccessPage, AdminOnlyCrm, CustomersHome, HouseholdPage, PersonPage, PreviewListPage } from "./pages/Customers";
 import { CrmHouseholdPage, CrmPersonPage, SearchPage } from "./pages/Crm";
 import { AccessLogPage, AidSettingsPage, RemovalsPage } from "./pages/CrmSensitive";
+import { HubspotSettingsPage } from "./pages/CrmHubspotSettings";
 import { useCustomersMe } from "./lib/customers";
 import { takeJustSignedIn } from "./lib/mode";
 import { useEffect } from "react";
@@ -90,6 +91,7 @@ function Gate() {
         <Route path="access/log" element={<AdminOnlyCrm><AccessLogPage /></AdminOnlyCrm>} />
         <Route path="settings" element={<Navigate to="/crm/settings/aid" replace />} />
         <Route path="settings/aid" element={<AdminOnlyCrm><AidSettingsPage /></AdminOnlyCrm>} />
+        <Route path="settings/hubspot" element={<AdminOnlyCrm><HubspotSettingsPage /></AdminOnlyCrm>} />
         <Route path="*" element={<Navigate to="/crm" replace />} />
       </Route>
     </Routes>

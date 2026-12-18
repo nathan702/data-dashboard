@@ -38,6 +38,18 @@ describe("matching build job", () => {
     for (const secret of demoSecrets()) expect(all).not.toContain(secret);
   });
 
+  it("keeps HubSpot out of matching until its preview is turned on (PR 10b), and copies its lists", async () => {
+    const store = new MemoryBuildStore();
+    store.records = DEMO_CONTACTS;
+    store.hubspotCatalog = [{ kind: "contact_property", name: "contact_type" }];
+    const lines: string[] = [];
+    expect(await runBuild(store, makeLogger((l) => lines.push(l)), KEY)).toBe(true);
+    expect(DEMO_CONTACTS.some((r) => r.source === "hubspot")).toBe(true);
+    expect(store.written!.sourceRecords.some((r) => r.source === "hubspot")).toBe(false);
+    expect(store.hubspotCatalogCopy).toEqual(store.hubspotCatalog);
+    expect(lines.some((l) => /hubspot catalog copied.*"rows":1/.test(l))).toBe(true);
+  });
+
   it("reports a failure instead of crashing", async () => {
     const store = new MemoryBuildStore();
     store.fingerprint = async () => {
@@ -54,7 +66,7 @@ describe("build self-check", () => {
     const lines: string[] = [];
     expect(await buildSelfCheck(real, scratch, makeLogger((l) => lines.push(l)), KEY)).toBe(true);
     expect(scratch.dropped).toBe(true);
-    expect(lines.filter((l) => /"step"/.test(l))).toHaveLength(14);
+    expect(lines.filter((l) => /"step"/.test(l))).toHaveLength(15);
   });
 
   it("checks activity on scratch tables against the marts' own totals for the real build's records", async () => {

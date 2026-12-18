@@ -210,13 +210,13 @@ if [ "$TRANSFORM_OK" != 1 ]; then
   FAILED=1
 fi
 if [ "$CUSTOMERS_OK" = 1 ]; then
-  echo "   ok    customer database: ingestion queries run (raw_contacts), Campminder contacts sheet readable, removal undos readable"
+  echo "   ok    customer database: ingestion queries run (raw_contacts, HubSpot tables), Campminder contacts sheet readable, removal undos readable, HubSpot settings readable"
 elif [ "$CUSTOMERS_OK" = 0 ]; then
-  echo "   FAIL  customer database: ingestion queries or Campminder contacts sheet — Logs: Cloud Run → Jobs → customers-ingest → the selfcheck execution"
+  echo "   FAIL  customer database: ingestion queries, Campminder contacts sheet or HubSpot lists — Logs: Cloud Run → Jobs → customers-ingest → the selfcheck execution"
   FAILED=1
 fi
 if [ "$BUILD_OK" = 1 ]; then
-  echo "   ok    customer database: matching build queries and loads run, activity, financial aid and detail counts match the marts, removals applied (customers)"
+  echo "   ok    customer database: matching build queries and loads run, activity, financial aid and detail counts match the marts, removals applied, HubSpot lists copied (customers)"
 elif [ "$BUILD_OK" = 0 ]; then
   echo "   FAIL  customer database: matching build — Logs: Cloud Run → Jobs → customers-build → the build-selfcheck execution"
   FAILED=1
@@ -231,7 +231,7 @@ if [ "$CUST_API_OK" != skipped ]; then
   WARM_DIRECT=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -X POST "$CUST_API_URL/customers-api/internal/warm" 2>/dev/null || echo 000)
   WARM_SITE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 90 -X POST -H "Authorization: Bearer not-a-token" "https://$PROJECT_ID.web.app/customers-api/internal/warm" 2>/dev/null || echo 000)
   if [ "$CUST_API_OK" = 1 ] && [ "$UNSIGNED" = 401 ] && [ "$WARM_DIRECT" = 401 ] && [ "$WARM_SITE" = 401 ]; then
-    echo "   ok    customer database: API queries run (preview, search incl. email prefixes, person and household pages, notes, removals, financial aid, detail, money with bookings, schools, access log page), access log streams, memory copy loads and matches BigQuery, unsigned requests and warm-up calls refused"
+    echo "   ok    customer database: API queries run (preview, search incl. email prefixes, person and household pages, notes, removals, financial aid, detail, money with bookings, schools, access log page, HubSpot settings), access log streams, memory copy loads and matches BigQuery, unsigned requests and warm-up calls refused"
   elif [ "$CUST_API_OK" != 1 ]; then
     echo "   FAIL  customer database: API queries or the memory copy — Logs: Cloud Run → Jobs → customers-api-check → the latest execution"
     FAILED=1

@@ -435,6 +435,55 @@ curl -sS -X PATCH -H "Authorization: Bearer $(gcloud auth print-access-token)" -
 the dashboard: a **CRM** button appears at the top right. Add everyone else on the Access
 page.
 
+**HubSpot contacts and waivers** (PR 10; details in `CUSTOMER_DATABASE.md`,
+section 11). The customer database reads every HubSpot contact each hour,
+with its **own** HubSpot key (the dashboard's deals-only key is untouched),
+keeping only name, email, phone, address, date added, Marketing OK?, birth
+year, job title (school contacts), company names and programs (deals). Until
+PR 10b turns it on, HubSpot isn't part of matching.
+
+1. HubSpot → **Development** → **Keys → Service keys** → **Create service
+   key**, named `Customer database`. **Add new scope** → tick only
+   `crm.objects.contacts.read`, `crm.schemas.contacts.read`,
+   `crm.objects.companies.read`, `crm.objects.deals.read` and
+   `crm.schemas.deals.read` (all read-only) → **Create**. Click the key's
+   name → **Show** → **Copy**.
+2. Store it in Cloud Shell (the command waits for the key; paste it and press
+   Enter; nothing is shown):
+
+   ```bash
+   read -rs V && printf '%s' "$V" | gcloud secrets create hubspot-customers-key --project=calleva-dashboard --replication-policy=automatic --data-file=- && unset V
+   ```
+
+   To replace it later, use `gcloud secrets versions add hubspot-customers-key`
+   the same way.
+3. Run `bash infra/setup.sh` in Cloud Shell: it lets `customers-ingest` (and
+   no other account) read the key.
+4. After the next ingest (:50) and build (:25), open **CRM → Settings →
+   HubSpot** and choose: the contact type property and which values are
+   waiver participants and school program contacts; what each
+   contact-to-contact label means (Child, Parent/Guardian, or leave the
+   contact out, for emergency contacts); the program label meaning "Waiver
+   Signer Only"; the Marketing OK? property and which answers mean yes and
+   no; the birth date property once HubSpot has one; job title; and the
+   program date. Save. The next ingest uses them.
+
+How the last HubSpot reads went (prints counts only):
+
+```bash
+gcloud logging read 'resource.type="cloud_run_job" AND resource.labels.job_name="customers-ingest" AND jsonPayload.message="contacts ingested" AND jsonPayload.source="hubspot"' --limit=5 --format=json | jq -r '.[] | select(.jsonPayload != null) | .timestamp + "  " + (.jsonPayload | ["status=" + (.status | tostring), "contacts=" + (.contacts | tostring), "kept=" + (.kept | tostring), "participants=" + (.participant | tostring), "parents=" + (.guardian | tostring), "school=" + (.org_contact | tostring), "programs=" + (.programs | tostring), "marketingNo=" + (.marketing_no | tostring), "unknownSettings=" + (.unknownSettings | tostring)] | join("  "))'
+```
+
+What's stored (prints counts only):
+
+```bash
+bq query --use_legacy_sql=false --format=json 'SELECT (SELECT COUNT(*) FROM raw_contacts.hubspot) AS contacts, (SELECT COUNTIF(kind = "participant") FROM raw_contacts.hubspot) AS participants, (SELECT COUNTIF(kind = "guardian") FROM raw_contacts.hubspot) AS parents, (SELECT COUNTIF(kind = "org_contact") FROM raw_contacts.hubspot) AS school_contacts, (SELECT COUNTIF(email_consent = FALSE) FROM raw_contacts.hubspot) AS marketing_no, (SELECT COUNT(*) FROM raw_contacts.hubspot_programs) AS programs, (SELECT COUNT(*) FROM raw_contacts.hubspot_companies) AS companies, (SELECT COUNTIF(relation = "parent_of") FROM raw_contacts.hubspot_links) AS parent_links, (SELECT COUNT(*) FROM customers.hubspot_catalog) AS catalog_rows' | jq -r '.[0] | to_entries[] | "\(.key): \(.value | tostring)"'
+```
+
+A run logs `hubspot contacts not connected` until the key is stored and
+granted, and `hubspot read out of time` (nothing written; the last copy
+kept) if reading everything took over 6 minutes; tell me if you see that.
+
 **New connector secrets** (for example a second FareHarbor company's keys)
 are readable by the connectors only once they're granted: run
 `bash infra/setup.sh` again after storing them (it grants every `fareharbor-*`
@@ -741,7 +790,8 @@ is then re-read from the API, so a forged one can't change any numbers.
 The dashboard reads HubSpot **deals** (and the deal pipelines) with a
 **service key**, through HubSpot's date-versioned APIs (`2026-09`, supported
 until about March 2028; set `HUBSPOT_API_VERSION` to move on). It never reads
-contacts, companies, emails or notes. (HubSpot stopped new legacy private apps
+contacts, companies, emails or notes (the customer database reads contacts
+with its own key: Customer database → HubSpot contacts and waivers). (HubSpot stopped new legacy private apps
 on October 26, 2026 and retires existing ones by September 2027. A
 `hubspot-private-app-token` secret is still used if there's no service key.)
 

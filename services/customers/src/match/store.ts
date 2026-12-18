@@ -75,6 +75,8 @@ export interface BuildStore {
   readDetailCounts(): Promise<DetailCounts>;
   /** Self-check: the marts' own counts for these records' keys, counted in SQL. */
   martDetailCountsFor(keys: ActivityKey[]): Promise<DetailCounts>;
+  /** PR 10: copies HubSpot's lists (raw_contacts.hubspot_catalog) to customers for the API; null before HubSpot was read. */
+  copyHubspotCatalog(): Promise<{ source: number; copied: number } | null>;
 }
 
 const addDaysIso = (iso: string, days: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
@@ -160,6 +162,9 @@ export function demoMarts(key: string) {
 
 export class MemoryBuildStore implements BuildStore {
   records: ContactRecord[] = [];
+  /** raw_contacts.hubspot_catalog rows (any shape), and their copy. */
+  hubspotCatalog: unknown[] | null = null;
+  hubspotCatalogCopy: unknown[] | null = null;
   settings: MatchSettings = DEFAULT_SETTINGS;
   written: BuildResult | null = null;
   writes = 0;
@@ -175,7 +180,9 @@ export class MemoryBuildStore implements BuildStore {
     return this.removals.join(",") + "|" + JSON.stringify(this.records).length + ":" + this.records.map((r) => `${r.source}:${r.sourceId}`).join(",").length + ":" + JSON.stringify(this.records);
   }
   async readRecords(limit?: number) {
-    return limit ? this.records.slice(0, limit) : this.records;
+    // As the BigQuery store: HubSpot stays out of matching until PR 10b.
+    const records = this.records.filter((r) => r.source !== "hubspot");
+    return limit ? records.slice(0, limit) : records;
   }
   async readPrevious() {
     return new Map<string, PreviousIds>((this.written?.sourceRecords ?? []).map((r) => [`${r.source}:${r.sourceId}`, { personId: r.personId, householdIds: r.householdIds }]));
@@ -249,6 +256,11 @@ export class MemoryBuildStore implements BuildStore {
       if (w && matches(r)) (t.householdLines += r.lines * w), (t.householdCents += r.cents * w);
     }
     return t;
+  }
+  async copyHubspotCatalog() {
+    if (!this.hubspotCatalog) return null;
+    this.hubspotCatalogCopy = [...this.hubspotCatalog];
+    return { source: this.hubspotCatalog.length, copied: this.hubspotCatalogCopy.length };
   }
   async readDetailMarts(): Promise<DetailMarts> {
     return this.marts.details ?? { sessions: [], bookings: [], money: [], schools: [] };

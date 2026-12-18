@@ -176,6 +176,14 @@ if gcloud secrets describe campminder-contacts-sheet-id >/dev/null 2>&1; then
 else
   echo "   (no campminder-contacts-sheet-id secret yet: Campminder contacts stay off)"
 fi
+# HubSpot contacts and waivers (PR 10): the customer database's own HubSpot
+# service key, readable by customers-ingest only (never the dashboard's accounts,
+# and not customers-api: Settings gets HubSpot's lists through the build).
+if gcloud secrets describe hubspot-customers-key >/dev/null 2>&1; then
+  secret_reader hubspot-customers-key "$CUST_INGEST_SA"
+else
+  echo "   (no hubspot-customers-key secret yet: HubSpot contacts stay off)"
+fi
 
 echo "==> Who else can read every dataset (project-level roles): check this list"
 gcloud projects get-iam-policy "$PROJECT_ID" --flatten='bindings[].members' \

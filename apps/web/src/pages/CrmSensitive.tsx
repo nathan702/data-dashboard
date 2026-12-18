@@ -293,6 +293,9 @@ export function CrmSettingsNav() {
       <NavLink to="/crm/settings/aid" className={({ isActive }) => (isActive ? "active" : "")}>
         Financial aid
       </NavLink>
+      <NavLink to="/crm/settings/hubspot" className={({ isActive }) => (isActive ? "active" : "")}>
+        HubSpot
+      </NavLink>
     </div>
   );
 }

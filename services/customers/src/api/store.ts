@@ -33,6 +33,9 @@ import {
   type PreviewSourceRecord,
   type PreviewSummary,
   type PreviewView,
+  type CrmHubspotCatalog,
+  type CrmHubspotSettings,
+  DEFAULT_CRM_HUBSPOT_SETTINGS,
 } from "@dash/shared";
 import type { ActivityResult } from "../match/activity.js";
 import type { AidResult } from "../match/aid.js";
@@ -68,6 +71,8 @@ export interface PreviewStore {
   list(view: PreviewView, opts: ListOptions): Promise<PreviewListResponse>;
   person(id: string): Promise<PreviewPersonDetail | null>;
   household(id: string): Promise<PreviewHouseholdDetail | null>;
+  /** PR 10: HubSpot's lists and the last read's counts (customers.hubspot_catalog), for Settings → HubSpot. */
+  hubspotCatalog(): Promise<CrmHubspotCatalog>;
 }
 
 /**
@@ -490,6 +495,10 @@ export interface AdminStore {
   // Financial aid rules (PR 8): which credit categories and line items count as aid.
   getAidRules(): Promise<AidRule[]>;
   setAidRules(rules: AidRule[], by: string): Promise<void>;
+
+  // Settings → HubSpot (PR 10): the latest saved settings (defaults before any), read by the ingest too.
+  getHubspotSettings(): Promise<CrmHubspotSettings>;
+  setHubspotSettings(settings: CrmHubspotSettings, by: string): Promise<void>;
 }
 
 /** Person and household ids as the build makes them (p_ / h_ and a hex hash). */
@@ -499,9 +508,47 @@ export const isHouseholdId = (id: string) => /^h_[0-9a-f]{16}$/.test(id);
 const recordKey = (r: { source: string; sourceId: string }) => `${r.source}:${r.sourceId}`;
 const shuffleKey = (l: MatchLink) => createHash("sha256").update(`${l.a}|${l.b}`).digest("hex");
 
+/** A row of customers.hubspot_catalog, as both stores read it. */
+export interface HubspotCatalogRow {
+  kind: string;
+  name: string | null;
+  label: string | null;
+  fieldType: string | null;
+  choiceValues: string[];
+  choiceLabels: string[];
+  n: number | null;
+  readAt: string | null;
+}
+
+/** customers.hubspot_catalog rows → what Settings → HubSpot shows, sorted by label. */
+export function hubspotCatalogFrom(rows: HubspotCatalogRow[]): CrmHubspotCatalog {
+  const byLabel = <T extends { label: string }>(xs: T[]) => xs.sort((a, b) => a.label.localeCompare(b.label, "en", { sensitivity: "base" }));
+  const props = (kind: string) =>
+    byLabel(rows.filter((r) => r.kind === kind && r.name).map((r) => ({
+      name: r.name!, label: r.label ?? r.name!, type: r.fieldType ?? "string",
+      options: r.choiceValues.map((value, i) => ({ value, label: r.choiceLabels[i] ?? value })),
+    })));
+  const labels = (kind: string) => byLabel(rows.filter((r) => r.kind === kind && r.name).map((r) => ({ id: r.name!, label: r.label ?? r.name! })));
+  const readAt = rows.map((r) => r.readAt).filter((x): x is string => !!x).sort().pop() ?? null;
+  return {
+    readAt,
+    contactProperties: props("contact_property"),
+    dealProperties: props("deal_property"),
+    contactLabels: labels("contact_label"),
+    dealLabels: labels("deal_label"),
+    counts: rows.filter((r) => r.kind === "count" && r.name).map((r) => ({ name: r.name!, n: r.n ?? 0 })),
+    typeCounts: rows.filter((r) => r.kind === "type_count" && r.name).map((r) => ({ value: r.name!, n: r.n ?? 0 })).sort((a, b) => b.n - a.n || a.value.localeCompare(b.value)),
+  };
+}
+
 /** The demo warehouse: one build of made-up people, kept in memory. */
 export class MemoryPreviewStore implements PreviewStore {
   private readonly records = new Map<string, SourceRecordOut>();
+  /** PR 10: HubSpot's lists as the build copied them (the demo's are made up). */
+  hubspotCatalogRows: HubspotCatalogRow[] = [];
+  async hubspotCatalog() {
+    return hubspotCatalogFrom(this.hubspotCatalogRows);
+  }
   constructor(
     private readonly res: BuildResult,
     private readonly builtAt: string | null = new Date().toISOString(),
@@ -615,6 +662,7 @@ export class MemoryAdminStore implements AdminStore {
   removals: Array<RemovalWrite["rows"][number] & { removalId: string; by: string; at: string; reason: string | null; sources: string[]; personId: string | null }> = [];
   undos: Array<{ removalId: string; by: string; at: string }> = [];
   aidRules: AidRule[] = [];
+  hubspotSettings: CrmHubspotSettings = DEFAULT_CRM_HUBSPOT_SETTINGS;
   private last = 0;
   /** Strictly increasing times, so "newest first" is well defined in tests. */
   private now() {
@@ -720,5 +768,11 @@ export class MemoryAdminStore implements AdminStore {
   }
   async setAidRules(rules: AidRule[]) {
     this.aidRules = rules.map((r) => ({ kind: r.kind, value: r.value }));
+  }
+  async getHubspotSettings() {
+    return structuredClone(this.hubspotSettings);
+  }
+  async setHubspotSettings(settings: CrmHubspotSettings) {
+    this.hubspotSettings = structuredClone(settings);
   }
 }

@@ -3,6 +3,8 @@ import express, { type NextFunction, type Request, type Response } from "express
 import {
   ACCESS_LOG_LIMIT,
   aidRulesSchema,
+  crmHubspotSettingsSchema,
+  type CrmHubspotSettingsResponse,
   customerAccessListSchema,
   isPreviewView,
   isRemovalReason,
@@ -305,6 +307,38 @@ export function createCustomersApi(opts: CustomersApiOptions) {
     await logged(req, "aid_rules_update", null, rules.length);
     await opts.admin.setAidRules(rules, req.customerViewer!.email);
     res.json({ rules });
+  });
+
+  // ---- Settings → HubSpot (PR 10): admins. HubSpot's lists (metadata) and the choices made from them. ----
+  api.get("/settings/hubspot", admin, async (req, res) => {
+    const [settings, catalog] = await Promise.all([opts.admin.getHubspotSettings(), opts.preview.hubspotCatalog()]);
+    await logged(req, "hubspot_settings", null, catalog.contactProperties.length);
+    const body: CrmHubspotSettingsResponse = { settings, catalog };
+    res.json(body);
+  });
+
+  api.put("/settings/hubspot", admin, async (req, res) => {
+    const parsed = crmHubspotSettingsSchema.safeParse((req.body as { settings?: unknown } | undefined)?.settings);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Those settings can't be saved: choose properties and labels from the lists" });
+      return;
+    }
+    const uniq = (xs: string[]) => [...new Set(xs)];
+    const d = parsed.data;
+    const settings = {
+      ...d,
+      participantTypes: uniq(d.participantTypes), schoolTypes: uniq(d.schoolTypes), childLabels: uniq(d.childLabels), parentLabels: uniq(d.parentLabels),
+      excludedLabels: uniq(d.excludedLabels), signerOnlyLabels: uniq(d.signerOnlyLabels), marketingYes: uniq(d.marketingYes), marketingNo: uniq(d.marketingNo),
+    };
+    const overlap = settings.marketingYes.some((v) => settings.marketingNo.some((n) => n.toLowerCase() === v.toLowerCase()))
+      || settings.childLabels.some((l) => settings.parentLabels.includes(l));
+    if (overlap) {
+      res.status(400).json({ error: "A value can't be both yes and no, and a label can't be both Child and Parent" });
+      return;
+    }
+    await logged(req, "hubspot_settings_update", null, 1);
+    await opts.admin.setHubspotSettings(settings, req.customerViewer!.email);
+    res.json({ settings });
   });
 
   // ---- Remove and undo (PR 8): admins. Keyed hashes only, never contact details. ----

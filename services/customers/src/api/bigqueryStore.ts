@@ -2,6 +2,9 @@ import { BigQuery, type TableField } from "@google-cloud/bigquery";
 import {
   type AidCandidate,
   type AidRule,
+  type CrmHubspotCatalog,
+  type CrmHubspotSettings,
+  parseCrmHubspotSettings,
   CRM_SEARCH_LIMIT,
   type CrmAidRow,
   type CrmNote,
@@ -38,6 +41,7 @@ import {
   SSN_PATTERN,
   type AccessLogEntry,
   type AdminStore,
+  hubspotCatalogFrom,
   type CrmStore,
   type ListOptions,
   type NoteTarget,
@@ -285,6 +289,16 @@ export class BigQueryPreviewStore implements PreviewStore {
       records: records.map(sourceRecord),
       links: links.map(linkRow),
     };
+  }
+
+  /** PR 10: HubSpot's lists for Settings → HubSpot; empty before the build has copied them. */
+  async hubspotCatalog(): Promise<CrmHubspotCatalog> {
+    if (!(await this.has("hubspot_catalog"))) return hubspotCatalogFrom([]);
+    const rows = await this.query(`SELECT catalog_kind, name, label, field_type, choice_values, choice_labels, n, ${TS("read_at")} AS read_at FROM ${this.t("hubspot_catalog")}`);
+    return hubspotCatalogFrom(rows.map((r) => ({
+      kind: String(r.catalog_kind), name: str(r.name), label: str(r.label), fieldType: str(r.field_type), choiceValues: arr(r.choice_values), choiceLabels: arr(r.choice_labels),
+      n: r.n == null ? null : num(r.n), readAt: str(r.read_at),
+    })));
   }
 }
 
@@ -642,6 +656,8 @@ export const ADMIN_SCHEMAS: Record<string, TableField[]> = {
   note_versions: [F("note_id", "STRING", "REQUIRED"), F("body", "STRING"), F("written_by", "STRING"), F("written_at", "TIMESTAMP"), F("replaced_at", "TIMESTAMP", "REQUIRED"), F("replaced_by", "STRING")],
   // Which credit categories and line items count as aid (Settings → Financial aid).
   aid_rules: [F("kind", "STRING", "REQUIRED"), F("value", "STRING", "REQUIRED"), F("set_by", "STRING"), F("set_at", "TIMESTAMP")],
+  // Settings → HubSpot (PR 10): one row per save, the latest counts; the ingest reads it.
+  hubspot_settings: [F("settings_json", "STRING", "REQUIRED"), F("set_by", "STRING"), F("set_at", "TIMESTAMP", "REQUIRED")],
 };
 /** The access log is kept a year (CUSTOMER_DATABASE.md 3.5): daily partitions that expire. */
 const ACCESS_LOG_DAYS = 366;
@@ -901,6 +917,20 @@ export class BigQueryAdminStore implements AdminStore {
        SELECT k, v, @by, CURRENT_TIMESTAMP() FROM UNNEST(@kinds) k WITH OFFSET o JOIN UNNEST(@vals) v WITH OFFSET o2 ON o = o2`,
       { by, kinds: rules.map((r) => r.kind), vals: rules.map((r) => r.value) },
       { by: "STRING", kinds: ["STRING"], vals: ["STRING"] },
+    );
+  }
+
+  // ---- Settings → HubSpot (PR 10) ----
+  async getHubspotSettings(): Promise<CrmHubspotSettings> {
+    const rows = await this.q(`SELECT settings_json FROM ${this.t("hubspot_settings")} ORDER BY set_at DESC LIMIT 1`);
+    return parseCrmHubspotSettings(typeof rows[0]?.settings_json === "string" ? rows[0].settings_json : null);
+  }
+
+  async setHubspotSettings(settings: CrmHubspotSettings, by: string) {
+    await this.dml(
+      `INSERT INTO ${this.t("hubspot_settings")} (settings_json, set_by, set_at) VALUES (@settings_json, @by, CURRENT_TIMESTAMP())`,
+      { settings_json: JSON.stringify(settings), by },
+      { settings_json: "STRING", by: "STRING" },
     );
   }
 

@@ -1,17 +1,18 @@
-import { BigQueryContactStore } from "./bigqueryStore.js";
+import { BigQueryContactStore, BigQueryHubspotStore } from "./bigqueryStore.js";
 import { makeLogger, type Logger } from "./log.js";
 import { BigQueryBuildStore } from "./match/bigqueryBuildStore.js";
 import { buildSelfCheck, runBuild } from "./match/run.js";
 import { SecretManagerStore, type SecretStore } from "./secrets.js";
 import { CampminderContacts, checkContactsSheet, HASH_KEY as CAMPMINDER_HASH_KEY, type SheetReader } from "./sources/campminder.js";
 import { FareharborContacts } from "./sources/fareharbor.js";
+import { HubspotContacts, type CatalogRow, type HubspotStore } from "./sources/hubspot.js";
 import type { ContactStore } from "./store.js";
 import type { ContactRecord } from "./types.js";
 
 /**
  * The customers-ingest Cloud Run job. Steps (the job's argument):
  * - "ingest" (default, hourly): every contact source that's ready
- *   (Campminder's contacts sheet, then FareHarbor bookings).
+ *   (Campminder's contacts sheet, HubSpot contacts, then FareHarbor bookings).
  * - "build" (the customers-build job, hourly at :25): matching, raw_contacts →
  *   the customers tables (match/build.ts), then activity from the marts
  *   (match/activity.ts). "build-selfcheck" (each deploy).
@@ -23,7 +24,16 @@ import type { ContactRecord } from "./types.js";
  */
 export const PSEUDONYMIZATION_SECRET = "pseudonymization-key";
 
-export async function selfCheck(store: ContactStore, log: Logger, sheet?: { secrets: SecretStore; reader?: SheetReader }): Promise<boolean> {
+/** The HubSpot part of the self-check: scratch companion tables, and HubSpot's lists if the key is there. */
+export interface HubspotSelfCheck {
+  scratch: HubspotStore & { countRows(table: string): Promise<number>; dropScratch(): Promise<void> };
+  /** Reads the real settings row (null when none is saved). */
+  settingsJson(): Promise<string | null>;
+  secrets: SecretStore;
+  fetchImpl?: typeof fetch;
+}
+
+export async function selfCheck(store: ContactStore, log: Logger, sheet?: { secrets: SecretStore; reader?: SheetReader }, hubspot?: HubspotSelfCheck): Promise<boolean> {
   const probe: ContactRecord = {
     source: "fareharbor",
     sourceId: "selfcheck:probe-1",
@@ -57,6 +67,38 @@ export async function selfCheck(store: ContactStore, log: Logger, sheet?: { secr
       return t === null || !Number.isNaN(Date.parse(t));
     }],
   ];
+  if (hubspot) {
+    const probeRow: CatalogRow = { kind: "count", name: "contacts", label: null, fieldType: null, choiceValues: ["a"], choiceLabels: ["A"], n: 1 };
+    checks.push(
+      ["hubspot_replace_all", async () => {
+        // The contacts table is replaced whole, with HubSpot's extra columns.
+        await store.replaceAll("selfcheck", [{ ...probe, sourceId: "selfcheck:hs-1", addedAt: "2026-01-02T03:04:05.000Z", jobTitle: "Probe" }]);
+        const rows = await store.all("selfcheck");
+        await store.replaceAll("selfcheck", []);
+        return rows.length === 1 && rows[0]!.addedAt === "2026-01-02T03:04:05.000Z" && rows[0]!.jobTitle === "Probe" && (await store.all("selfcheck")).length === 0;
+      }],
+      ["hubspot_tables_load", async () => {
+        const s = hubspot.scratch;
+        await s.writeLinks([{ contactId: "1", toType: "deal", toId: "2", relation: "signer_only", labelIds: ["USER_DEFINED:9"] }]);
+        await s.writeCompanies([{ companyId: "3", name: "Probe School" }]);
+        await s.writePrograms([{ dealId: "2", name: "Probe Program", date: "2026-05-01", pipeline: "default" }]);
+        await s.writeCatalog([probeRow]);
+        const n = [await s.countRows("hubspot_links"), await s.countRows("hubspot_companies"), await s.countRows("hubspot_programs"), await s.countRows("hubspot_catalog")];
+        await s.dropScratch();
+        return n.every((x) => x === 1);
+      }],
+      ["hubspot_settings_readable", async () => {
+        const json = await hubspot.settingsJson();
+        return json === null || typeof json === "string";
+      }],
+      ["hubspot_lists_readable", async () => {
+        const lists = await new HubspotContacts({ secrets: hubspot.secrets, store, hubspot: hubspot.scratch, log, pseudonymizationKey: "x".repeat(32), fetchImpl: hubspot.fetchImpl }).checkLists();
+        if (!lists) log.warn("hubspot contacts not connected", { source: "hubspot" });
+        else log.info("hubspot lists", { source: "hubspot", ...lists });
+        return true;
+      }],
+    );
+  }
   if (sheet) {
     checks.push(["campminder_sheet_readable", async () => {
       const status = await checkContactsSheet(sheet.secrets, sheet.reader);
@@ -105,7 +147,18 @@ export interface IngestOptions {
   /** Tests only: stand-ins for the Sheets API and FareHarbor. */
   sheetReader?: SheetReader;
   fetchImpl?: typeof fetch;
+  /** HubSpot's companion tables (PR 10); HubSpot is skipped without them. */
+  hubspot?: HubspotStore;
+  /** Tests only: a stand-in for HubSpot's API. */
+  hubspotFetch?: typeof fetch;
 }
+/**
+ * HubSpot's share of the run. FareHarbor had 20 minutes after Campminder; it
+ * now gets 20 minutes less HubSpot's time (at least 5), so a run ends no later
+ * than before (the job stops at 30 minutes).
+ */
+const HUBSPOT_BUDGET_MS = 6 * 60_000;
+const FAREHARBOR_SHARE_MS = 20 * 60_000;
 
 export async function ingest(secrets: SecretStore, store: ContactStore, log: Logger, opts: IngestOptions = {}): Promise<boolean> {
   const key = await secrets.get(PSEUDONYMIZATION_SECRET);
@@ -142,8 +195,21 @@ export async function ingest(secrets: SecretStore, store: ContactStore, log: Log
       log.error("contacts ingest failed", err, { source: "campminder" });
       ok = false;
     }
+    // HubSpot (PR 10): every contact again each run, so it needs no undo handling.
+    const hubspotStarted = Date.now();
+    if (opts.hubspot) {
+      try {
+        const hs = await new HubspotContacts({ secrets, store, hubspot: opts.hubspot, log, pseudonymizationKey: key, budgetMs: HUBSPOT_BUDGET_MS, fetchImpl: opts.hubspotFetch }).run();
+        log.info("contacts ingested", { source: "hubspot", status: hs.status, ...hs.counts });
+        if (hs.status === "not_connected") log.warn("hubspot contacts not connected", { source: "hubspot" });
+      } catch (err) {
+        log.error("contacts ingest failed", err, { source: "hubspot" });
+        ok = false;
+      }
+    }
     try {
-      const fh = await new FareharborContacts({ secrets, store, log, pseudonymizationKey: key, fetchImpl: opts.fetchImpl, fullReadAfter: undoneAt }).run();
+      const budgetMs = Math.max(5 * 60_000, FAREHARBOR_SHARE_MS - (Date.now() - hubspotStarted));
+      const fh = await new FareharborContacts({ secrets, store, log, pseudonymizationKey: key, fetchImpl: opts.fetchImpl, fullReadAfter: undoneAt, budgetMs }).run();
       log.info("contacts ingested", { source: "fareharbor", status: fh.status, ...fh.counts });
     } catch (err) {
       log.error("contacts ingest failed", err, { source: "fareharbor" });
@@ -199,8 +265,8 @@ async function main() {
   else {
     const store = new BigQueryContactStore(projectId, "raw_contacts", "customers_admin", location);
     const secrets = new SecretManagerStore(projectId);
-    if (step === "selfcheck") ok = await selfCheck(store, log, { secrets });
-    else if (step === "ingest") ok = await ingest(secrets, store, log);
+    if (step === "selfcheck") ok = await selfCheck(store, log, { secrets }, { scratch: new BigQueryHubspotStore(store, "_selfcheck_"), settingsJson: () => store.hubspotSettingsJson(), secrets });
+    else if (step === "ingest") ok = await ingest(secrets, store, log, { hubspot: new BigQueryHubspotStore(store) });
     else if (step === "fareharbor-survey") ok = await fareharborSurvey(secrets, store, log);
     else throw new Error("unknown step");
   }

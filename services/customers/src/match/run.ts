@@ -82,7 +82,23 @@ export async function runBuild(store: BuildStore, log: Logger, key: string, now 
   const activity = await refreshActivity(store, log, key, now);
   const aid = await refreshAid(store, log, key, now);
   const details = await refreshDetails(store, log, key, now);
-  return activity && aid && details && matched;
+  const hubspot = await refreshHubspotCatalog(store, log);
+  return activity && aid && details && hubspot && matched;
+}
+
+/**
+ * HubSpot's lists for Settings → HubSpot (PR 10): copied every run from what
+ * the ingest read, since customers-api can't read raw_contacts. Counts only.
+ */
+export async function refreshHubspotCatalog(store: BuildStore, log: Logger): Promise<boolean> {
+  try {
+    const res = await store.copyHubspotCatalog();
+    log.info("hubspot catalog copied", res ? { status: "ok", rows: res.copied } : { status: "not_read_yet" });
+    return true;
+  } catch (err) {
+    log.error("hubspot catalog failed", err);
+    return false;
+  }
 }
 
 async function runMatching(store: BuildStore, log: Logger, key: string, now: () => Date): Promise<boolean> {
@@ -207,6 +223,12 @@ export async function buildSelfCheck(real: BuildStore, scratch: BuildStore & { d
         households: res.totals.households, householdsWithLocation: res.totals.householdsWithLocation, schoolSpellings: res.schools.length,
       });
       return JSON.stringify(written) === JSON.stringify(expected);
+    }],
+    // PR 10: HubSpot's lists copied to a scratch table, every row.
+    ["hubspot_catalog_copy", async () => {
+      const res = await scratch.copyHubspotCatalog();
+      log.info("build selfcheck hubspot catalog", res ? { rows: res.copied, expected: res.source } : { status: "not_read_yet" });
+      return res === null || res.copied === res.source;
     }],
     ["state_round_trip", async () => {
       const v = new Date().toISOString();
